@@ -1,0 +1,13 @@
+# Editor / OS cruft
+.DS_Store
+.vscode/
+.idea/
+
+# Build output (see ps_scripts/build.ps1 / build.sh)
+ps_scripts/dist/
+
+# Test run logs (see run_all_tests.sh)
+test_logs/
+
+# Local secrets (RTR creds, device AIDs) - see run_all_tests.sh --rtr
+.env.local
