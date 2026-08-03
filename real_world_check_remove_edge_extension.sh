@@ -512,7 +512,29 @@ if [[ "$PLATFORM" == "windows-rtr" ]]; then
     "$ROOT_DIR/ps_scripts/build.sh" >/dev/null
   }
   deploy_dist() { :; }
-  run_dist_script() { rtr_run_dist_script_windows "$1" "$2"; }
+  # A reused RTR session can still expire mid-run - confirmed real: a long
+  # real-world check with real install/wait cycles between calls leaves
+  # real multi-minute gaps with zero RTR traffic on that session, and a
+  # later call can come back with no cloud_request_id at all (session
+  # idle/expired server-side). rtr_send's own `exit 1` only kills the
+  # immediately-enclosing subshell (the `$(run_dist_script ...)` at the
+  # scenario call site), so a stale session shows up here as an empty
+  # response, not a crash - detect that and transparently retry once with
+  # a freshly-opened session rather than leaving every remaining scenario
+  # in the run failing for a reason that has nothing to do with the
+  # script under test.
+  run_dist_script() {
+    local out
+    out="$(rtr_run_dist_script_windows "$1" "$2")"
+    if [[ -z "$out" ]]; then
+      echo "  [windows-rtr] empty response from a reused session - it may have expired; clearing and retrying once with a fresh session" >&2
+      rm -f "$RTR_SESSION_FILE" 2>/dev/null || true
+      RTR_SESSION_ID=""
+      RTR_TOKEN=""
+      out="$(rtr_run_dist_script_windows "$1" "$2")"
+    fi
+    printf '%s' "$out"
+  }
   cleanup_deployed_script() { rtr_cleanup_deployed_script; }
 fi
 

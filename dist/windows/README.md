@@ -121,3 +121,11 @@ $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
   service instead, which isn't attached to that job, so the process
   survives past the launching SSH call returning - this is what the
   real-world check's own `launch_edge` helper uses.
+- **A real RTR session can expire mid-run** - not a bug in this script
+  (which never opens an RTR session itself), but load-bearing for the
+  `windows-rtr` real-world check: a long run with real install/wait cycles
+  between scenarios leaves real multi-minute gaps with no RTR traffic, and
+  a later call against the same reused session can come back empty
+  (expired). The check now detects that and transparently reopens a fresh
+  session + retries once, confirmed to actually recover mid-run rather
+  than failing every remaining scenario.
