@@ -169,21 +169,38 @@ Describe 'Get-EdgeRunOutcome' {
     $o.Changed | Should -BeFalse
   }
 
-  It 'registry write fails -> failure, EDGE_EXTENSION_REMOVE_FAILED' {
+  It 'registry write fails -> failure, POLICY_WRITE_FAILED (canonical code, not a script-local one)' {
     $regResult = [PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'access denied' }
     $o = Get-EdgeRunOutcome 'set' $regResult @() $false
     $o.Status | Should -Be 'failure'
-    $o.Error.Code | Should -Be 'EDGE_EXTENSION_REMOVE_FAILED'
-    $o.Error.Stderr | Should -Match 'access denied'
+    $o.Error.Code | Should -Be 'POLICY_WRITE_FAILED'
+    $o.Error.Message | Should -Match 'access denied'
+    $o.Error.PSObject.Properties.Name | Should -Not -Contain 'Stderr'
   }
 
-  It 'one target removal fails -> failure, includes its stderr' {
+  It 'one target removal fails -> failure, DELETE_FAILED, message includes its stderr' {
     $targets = @(
       [PSCustomObject]@{ Attempted = $true; Ok = $true; Stderr = ''; PathExistsAfter = $false }
       [PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'locked file'; PathExistsAfter = $true }
     )
     $o = Get-EdgeRunOutcome 'noop' $null $targets $false
     $o.Status | Should -Be 'failure'
-    $o.Error.Stderr | Should -Match 'locked file'
+    $o.Error.Code | Should -Be 'DELETE_FAILED'
+    $o.Error.Message | Should -Match 'locked file'
+  }
+
+  It 'a target skipped by the safety guard (Attempted=$false) is never counted as a failure' {
+    $targets = @(
+      [PSCustomObject]@{ Attempted = $false; Ok = $false; Stderr = ''; PathExistsAfter = $true; Reason = 'failed_safety_guard' }
+    )
+    $o = Get-EdgeRunOutcome 'noop' $null $targets $false
+    $o.Status | Should -Not -Be 'failure'
+  }
+
+  It 'registry failure takes priority over a same-run target failure (registry runs first)' {
+    $regResult = [PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'access denied' }
+    $targets = @([PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'locked file'; PathExistsAfter = $true })
+    $o = Get-EdgeRunOutcome 'set' $regResult $targets $false
+    $o.Error.Code | Should -Be 'POLICY_WRITE_FAILED'
   }
 }

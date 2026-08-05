@@ -58,7 +58,7 @@
 #   2  re-run of 1 (already blocked, still absent) -> skipped, changed=false, registry_action=noop
 #   -- real install from the Microsoft Edge Add-ons store happens here --
 #   3  the just-installed real extension, present in Default -> success, changed=true, removed on disk + registry set
-#   4  real extension present in two profiles for the same user -> both removed, targets_found=2
+#   4  real extension present in two profiles for the same user -> both removed, removals_found=2
 #   5  dry_run:true with the real extension present -> skipped, nothing deleted or written
 #   6  invalid extension_id -> INVALID_PARAMS
 #   7  mixed-case extension_id input still finds/removes the real lowercase on-disk folder
@@ -318,25 +318,46 @@ rtr_save_session() {
 # Mints a bearer token from FALCON_CLIENT_ID/FALCON_CLIENT_SECRET - read
 # from the environment only, never a CLI flag (shell history/`ps` exposure
 # to other processes on the machine).
+#
+# FIX (real-run): no `-f` on either curl call in this file anymore. `-f`
+# makes curl fail silently on an HTTP error response - exit nonzero AND
+# discard the response body entirely - confirmed real via the sibling
+# vscode_extension_manager project's own real_world_check script: a real
+# session-open failure there showed up as "Error: could not open an RTR
+# session against device <AID>: " with NOTHING after the colon, because
+# the real Falcon error body (which would have said WHY - a policy issue,
+# a transient device-offline state, rate limiting, ...) was silently
+# thrown away by curl itself before the script ever saw it. Neither call
+# site here checks curl's own exit code anyway (both already check
+# whether the field they parsed out of the response is empty), so
+# dropping `-f` costs nothing on the success path and means a real
+# failure's own response body actually reaches the error message that
+# already prints it.
 rtr_token() {
   if [[ -z "${FALCON_CLIENT_ID:-}" || -z "${FALCON_CLIENT_SECRET:-}" ]]; then
     echo "Error: --platform windows-rtr requires FALCON_CLIENT_ID and FALCON_CLIENT_SECRET in the environment" >&2
     exit 1
   fi
-  RTR_TOKEN="$(curl -sf -X POST "$RTR_API_BASE/oauth2/token" \
-    -d "client_id=$FALCON_CLIENT_ID" -d "client_secret=$FALCON_CLIENT_SECRET" \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin).get("access_token") or "")')"
+  local resp
+  resp="$(curl -s -X POST "$RTR_API_BASE/oauth2/token" \
+    -d "client_id=$FALCON_CLIENT_ID" -d "client_secret=$FALCON_CLIENT_SECRET")"
+  RTR_TOKEN="$(printf '%s' "$resp" | python3 -c 'import json, sys
+try:
+    print(json.load(sys.stdin).get("access_token") or "")
+except Exception:
+    print("")')"
   if [[ -z "$RTR_TOKEN" ]]; then
-    echo "Error: could not mint a Falcon API bearer token - check FALCON_CLIENT_ID/FALCON_CLIENT_SECRET" >&2
+    echo "Error: could not mint a Falcon API bearer token - check FALCON_CLIENT_ID/FALCON_CLIENT_SECRET. Response: $resp" >&2
     exit 1
   fi
 }
 
 # $1 = HTTP method, $2 = path (from the API root), remaining args passed
-# straight to curl (headers, -d body, -F form fields, ...).
+# straight to curl (headers, -d body, -F form fields, ...). See rtr_token's
+# own FIX comment above for why there is deliberately no `-f` here.
 rtr_api() {
   local method="$1" path="$2"; shift 2
-  curl -sf -X "$method" "$RTR_API_BASE$path" -H "Authorization: Bearer $RTR_TOKEN" "$@"
+  curl -s -X "$method" "$RTR_API_BASE$path" -H "Authorization: Bearer $RTR_TOKEN" "$@"
 }
 
 # Clears any stale put-file already in the cloud inventory under this same
@@ -858,7 +879,7 @@ if should_run_scenario 1; then
   assert_eq "status success" "success" "$(json_field "$env" status)"
   assert_eq "changed true" "true" "$(json_field "$env" changed)"
   assert_eq "registry_action set" "set" "$(json_field "$env" registry_action)"
-  assert_eq "targets_found 0" "0" "$(json_field "$env" targets_found)"
+  assert_eq "removals_found 0" "0" "$(json_field "$env" removals_found)"
 fi
 
 if should_run_scenario 2; then
@@ -892,8 +913,8 @@ if should_run_scenario 3; then
   env="$(run_dist_script "{\"extension_id\":\"$REAL_EXT_ID\"}" false)"
   assert_eq "status success" "success" "$(json_field "$env" status)"
   assert_eq "changed true" "true" "$(json_field "$env" changed)"
-  assert_eq "targets_found 1" "1" "$(json_field "$env" targets_found)"
-  assert_eq "targets_removed 1" "1" "$(json_field "$env" targets_removed)"
+  assert_eq "removals_found 1" "1" "$(json_field "$env" removals_found)"
+  assert_eq "removals_removed 1" "1" "$(json_field "$env" removals_removed)"
   exists_after="$(path_exists "C:\\Users\\$TEST_USER\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Extensions\\$REAL_EXT_ID")"
   assert_eq "real extension folder actually gone" "False" "$exists_after"
 fi
@@ -962,8 +983,8 @@ if should_run_scenario 4; then
   reseed_real_extension "$TEST_USER" "Profile 1" "$REAL_EXT_ID"
   env="$(run_dist_script "{\"extension_id\":\"$REAL_EXT_ID\"}" false)"
   assert_eq "status success" "success" "$(json_field "$env" status)"
-  assert_eq "targets_found 2" "2" "$(json_field "$env" targets_found)"
-  assert_eq "targets_removed 2" "2" "$(json_field "$env" targets_removed)"
+  assert_eq "removals_found 2" "2" "$(json_field "$env" removals_found)"
+  assert_eq "removals_removed 2" "2" "$(json_field "$env" removals_removed)"
 fi
 
 if should_run_scenario 5; then
@@ -995,7 +1016,7 @@ if should_run_scenario 7; then
   env="$(run_dist_script "{\"extension_id\":\"$upper_id\"}" false)"
   assert_eq "status success" "success" "$(json_field "$env" status)"
   assert_eq "extension_id normalized to lowercase" "$REAL_EXT_ID" "$(json_field "$env" extension_id)"
-  assert_eq "targets_removed 1" "1" "$(json_field "$env" targets_removed)"
+  assert_eq "removals_removed 1" "1" "$(json_field "$env" removals_removed)"
 fi
 
 if should_run_scenario 8; then

@@ -91,6 +91,17 @@ Describe 'Remove-EdgeExtension.Runner' {
       param($Id)
       foreach ($i in @($Id)) { $script:StopProcessLog.Add($i) }
     }
+    $script:GracefulCloseLog = New-Object System.Collections.Generic.List[object]
+    # Default: simulate the graceful close actually working (the process
+    # exits in response to CloseMainWindow) - matches the common real-world
+    # case. A dedicated test overrides this to leave RunningEdgePids
+    # populated instead, exercising the force-kill fallback.
+    Mock Invoke-EdgeCloseMainWindow {
+      param($ProcessId)
+      $script:GracefulCloseLog.Add($ProcessId)
+      $script:MockConfig.RunningEdgePids = @()
+    }
+    Mock Start-Sleep { }
   }
 
   Context 'Find-EdgeExtensionTargets' {
@@ -133,18 +144,38 @@ Describe 'Remove-EdgeExtension.Runner' {
   }
 
   Context 'Stop-EdgeProcesses' {
-    It 'stops every running msedge.exe pid and reports them' {
+    It 'graceful close succeeds -> reports both pids stopped, never force-kills' {
       $script:MockConfig.RunningEdgePids = @(111, 222)
       $stopped = @(Stop-EdgeProcesses)
       $stopped | Should -Contain 111
       $stopped | Should -Contain 222
-      $script:StopProcessLog.Count | Should -Be 2
+      $script:GracefulCloseLog | Should -Contain 111
+      $script:GracefulCloseLog | Should -Contain 222
+      # Default mock simulates the graceful close actually working -
+      # Stop-Process (force) should never be needed.
+      $script:StopProcessLog.Count | Should -Be 0
     }
 
-    It 'no running processes -> nothing stopped' {
+    It 'graceful close does not stick -> falls back to force-kill after giving it its full chance' {
+      $script:MockConfig.RunningEdgePids = @(111, 222)
+      Mock Invoke-EdgeCloseMainWindow {
+        param($ProcessId)
+        $script:GracefulCloseLog.Add($ProcessId)
+      }
+      $stopped = @(Stop-EdgeProcesses)
+      $script:GracefulCloseLog | Should -Contain 111
+      Should -Invoke Start-Sleep -Times 5
+      $script:StopProcessLog | Should -Contain 111
+      $script:StopProcessLog | Should -Contain 222
+      $stopped | Should -Contain 111
+      $stopped | Should -Contain 222
+    }
+
+    It 'no running processes -> nothing stopped, graceful close never attempted' {
       $stopped = @(Stop-EdgeProcesses)
       $stopped.Count | Should -Be 0
       $script:StopProcessLog.Count | Should -Be 0
+      $script:GracefulCloseLog.Count | Should -Be 0
     }
   }
 
@@ -164,7 +195,7 @@ Describe 'Remove-EdgeExtension.Runner' {
       $env.status | Should -Be 'success'
       $env.changed | Should -BeTrue
       $env.registry_action | Should -Be 'set'
-      $env.targets_found | Should -Be 0
+      $env.removals_found | Should -Be 0
       $env.os_family | Should -Be 'windows'
     }
 
@@ -196,8 +227,8 @@ Describe 'Remove-EdgeExtension.Runner' {
       $env.status | Should -Be 'success'
       $env.changed | Should -BeTrue
       $env.registry_action | Should -Be 'set'
-      $env.targets_found | Should -Be 1
-      $env.targets_removed | Should -Be 1
+      $env.removals_found | Should -Be 1
+      $env.removals_removed | Should -Be 1
       $script:RemoveLog | Should -Contain $script:JdoeExtPath
       $script:MockConfig.RegistryWriteLog.Count | Should -Be 1
       $script:MockConfig.RegistryWriteLog[0] | Should -Match $script:ExtId
@@ -240,22 +271,35 @@ Describe 'Remove-EdgeExtension.Runner' {
       $script:RemoveLog | Should -Contain $script:JdoeExtPath
     }
 
-    It 'registry write failure -> failure envelope, on-disk deletion still attempted' {
+    It 'registry write failure -> failure envelope, POLICY_WRITE_FAILED, no stderr key on error' {
       Seed-InstalledExtension
       $script:MockConfig.RegistryWriteOk = $false
       $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
       $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
       $env.status | Should -Be 'failure'
-      $env.error.code | Should -Be 'EDGE_EXTENSION_REMOVE_FAILED'
+      $env.error.code | Should -Be 'POLICY_WRITE_FAILED'
+      $env.error.PSObject.Properties.Name | Should -Not -Contain 'stderr'
     }
 
-    It 'on-disk removal failure -> failure envelope' {
+    It 'on-disk removal failure -> failure envelope, DELETE_FAILED' {
       Seed-InstalledExtension
       $script:MockConfig.RemoveOk = $false
       $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
       $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
       $env.status | Should -Be 'failure'
-      $env.error.code | Should -Be 'EDGE_EXTENSION_REMOVE_FAILED'
+      $env.error.code | Should -Be 'DELETE_FAILED'
+      $env.removals[0].error | Should -Match 'Remove-Item failed'
+    }
+
+    It 'a target under a symlinked/junctioned ancestor is skipped by the safety guard, never deleted, never a hard failure' {
+      Seed-InstalledExtension
+      Mock Test-EdgeReparsePointAncestor { $true }
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.status | Should -Not -Be 'failure'
+      $script:RemoveLog.Count | Should -Be 0
+      $env.removals[0].reason | Should -Be 'failed_safety_guard'
+      $env.removals[0].ok | Should -BeFalse
     }
 
     It 'envelope uses snake_case field names' {
@@ -265,7 +309,7 @@ Describe 'Remove-EdgeExtension.Runner' {
       $raw | Should -Match '"os_family"'
       $raw | Should -Match '"extension_id"'
       $raw | Should -Match '"registry_action"'
-      $raw | Should -Match '"targets_found"'
+      $raw | Should -Match '"removals_found"'
       $raw | Should -Not -Match '"OsFamily"'
     }
 

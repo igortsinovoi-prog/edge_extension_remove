@@ -144,33 +144,45 @@ function Set-EdgeExtensionSettingsBlocked {
 #   TargetResults  : array of @{ Attempted; Ok; Stderr; PathExistsAfter },
 #                    one per extension_id folder actually found on disk -
 #                    profiles where it was absent are never included here.
+#                    A target skipped by the safety guard (Reason =
+#                    'failed_safety_guard') has Attempted=$false and is
+#                    never counted as a failure here - per the fleet's own
+#                    "guard failure -> skipped, never abort the run" rule.
 #   DryRun         : bool
+#
+# Error code: the registry write and the on-disk deletions are two
+# genuinely distinct failure classes with two distinct registered codes
+# (glow-template docs/reference/uniformity-conventions.md's closed
+# error.code vocabulary) - POLICY_WRITE_FAILED vs DELETE_FAILED - rather
+# than one script-local catch-all. Registry is written first in the
+# actual execution order, so a registry failure takes priority (matches
+# the fleet's "top-level code = the FIRST failing thing's own
+# classification" rule) over a same-run on-disk failure.
 function Get-EdgeRunOutcome {
   param($RegistryAction, $RegistryResult, [array]$TargetResults, [bool]$DryRun)
 
-  $stderrParts = @()
-  $anyFailure = $false
+  $registryFailed = [bool]($RegistryAction -eq 'set' -and $RegistryResult -and $RegistryResult.Attempted -and -not $RegistryResult.Ok)
+  $failedTargets = @($TargetResults | Where-Object { $_.Attempted -and -not $_.Ok })
 
-  if ($RegistryAction -eq 'set' -and $RegistryResult -and $RegistryResult.Attempted -and -not $RegistryResult.Ok) {
-    $anyFailure = $true
-    if ($RegistryResult.Stderr) { $stderrParts += $RegistryResult.Stderr }
-  }
-  foreach ($t in $TargetResults) {
-    if ($t.Attempted -and -not $t.Ok) {
-      $anyFailure = $true
-      if ($t.Stderr) { $stderrParts += $t.Stderr }
-    }
-  }
-
-  if ($anyFailure) {
+  if ($registryFailed) {
+    $msg = 'failed to write ExtensionSettings registry policy'
+    if ($RegistryResult.Stderr) { $msg = "${msg}: $($RegistryResult.Stderr)" }
     return [PSCustomObject]@{
       Status  = 'failure'
       Changed = $false
-      Error   = [PSCustomObject]@{
-        Code    = 'EDGE_EXTENSION_REMOVE_FAILED'
-        Message = 'failed to enforce Edge extension removal'
-        Stderr  = ($stderrParts -join '; ')
-      }
+      Error   = [PSCustomObject]@{ Code = 'POLICY_WRITE_FAILED'; Message = $msg }
+    }
+  }
+  if ($failedTargets.Count -gt 0) {
+    # First failing target's own text, not an aggregate blob of every
+    # failure - matches the fleet's own row-failure propagation rule.
+    $first = $failedTargets[0]
+    $msg = 'failed to delete one or more Extensions folders'
+    if ($first.Stderr) { $msg = "${msg}: $($first.Stderr)" }
+    return [PSCustomObject]@{
+      Status  = 'failure'
+      Changed = $false
+      Error   = [PSCustomObject]@{ Code = 'DELETE_FAILED'; Message = $msg }
     }
   }
 
@@ -316,6 +328,39 @@ function Remove-EdgePath {
   }
 }
 
+# Generic safe-path guard (glow-template docs/reference/shared-helpers-win.md
+# #3, "the fleet's most security-critical helper - every path a script
+# will read, write, or delete must pass through this before the
+# operation"). extension_id itself can't carry traversal chars (locked to
+# the a-p regex, Test-EdgeExtensionId), and user/profile names come from
+# real directory enumeration rather than caller input - but a reparse
+# point anywhere in the ancestor chain (a symlinked/junction profile
+# root, a redirected "Extensions" folder, ...) could still make
+# Remove-Item -Recurse -Force delete something outside the real intended
+# scope. Checked once per discovered target, right before deletion.
+function Test-EdgeReparsePointAncestor {
+  param([string]$Path)
+  if (-not $Path) { return $false }
+  $norm = $Path.TrimEnd('\')
+  if ($norm.Length -lt 2 -or $norm[1] -ne ':') { return $false }
+  $current = $norm.Substring(0, 2) + '\'
+  $rest = if ($norm.Length -gt 3) { $norm.Substring(3) } else { '' }
+  $segments = $rest.Split('\') | Where-Object { $_ }
+  foreach ($segment in $segments) {
+    $current = Join-Path $current $segment
+    if (Test-EdgePathExists $current) {
+      try {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+        if ($item.LinkType) { return $true }
+      } catch {
+        # Can't inspect it - fail closed, same as a confirmed reparse point.
+        return $true
+      }
+    }
+  }
+  return $false
+}
+
 # ===== Section 3: Registry Helpers (mockable seams) =====
 
 function Get-EdgeRegistryValue {
@@ -388,16 +433,52 @@ function Get-EdgeProcessIds {
   }
 }
 
+# Wrapped as its own function (not Get-Process + .CloseMainWindow()
+# inlined at the call site) so it's mockable as a single unit in tests -
+# a real Process object's own CloseMainWindow() is a .NET object method,
+# not a PowerShell command, so Pester's Mock can't intercept it directly.
+function Invoke-EdgeCloseMainWindow {
+  param([int]$ProcessId)
+  try {
+    $proc = Get-Process -Id $ProcessId -ErrorAction Stop
+    if ($proc.MainWindowHandle -ne 0) { [void]$proc.CloseMainWindow() }
+  } catch {}
+}
+
+# Graceful-then-force kill ladder (glow-template docs/reference/
+# shared-helpers-win.md #2's canonical Stop-Browser pattern):
+# CloseMainWindow() (WM_CLOSE - lets Edge save session/tabs) first, wait,
+# THEN Stop-Process -Force on whatever survives - reduces exactly the
+# "lose open tabs/unsaved form data" risk this whole feature is opt-in
+# because of (see this file's own header) instead of going straight to a
+# force-kill. Helper/renderer/GPU child processes don't own a visible
+# main window, so they never respond to the graceful step and are always
+# swept by the force pass - expected, not a bug.
 function Stop-EdgeProcesses {
   $pids = @(Get-EdgeProcessIds)
+  if ($pids.Count -eq 0) { return @() }
+
+  foreach ($processId in $pids) {
+    Invoke-EdgeCloseMainWindow $processId
+  }
+  $waited = 0
+  while ((@(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ }).Count -gt 0 -and $waited -lt 5) {
+    Start-Sleep -Seconds 1
+    $waited++
+  }
+
+  $stillRunning = @(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ }
   $stopped = @()
   foreach ($processId in $pids) {
-    try {
-      Stop-Process -Id $processId -Force -ErrorAction Stop
-      $stopped += $processId
-    } catch {
-      Write-EdgeDiag "WARN: failed to stop msedge.exe pid ${processId}: $_"
+    if ($stillRunning -contains $processId) {
+      try {
+        Stop-Process -Id $processId -Force -ErrorAction Stop
+      } catch {
+        Write-EdgeDiag "WARN: failed to stop msedge.exe pid ${processId}: $_"
+        continue
+      }
     }
+    $stopped += $processId
   }
   return $stopped
 }
@@ -412,14 +493,27 @@ function Get-EdgeProp {
   return $prop.Value
 }
 
+# Strict dry_run cast (glow-template docs/reference/uniformity-conventions.md
+# "dry_run (R1)"): a real bool passes through as-is; of strings, ONLY the
+# exact lowercase literal "true" is truthy - -ceq (case-sensitive), not
+# -eq, which would wrongly accept "True"/"TRUE" too. A caller who intends
+# a safe dry-run test but supplies a case-mismatched string should NOT
+# accidentally trigger a real removal.
 function ConvertTo-EdgeBool {
   param($Value, [bool]$Default)
   if ($Value -is [bool]) { return $Value }
-  if ($Value -is [string]) { return $Value -eq 'true' }
+  if ($Value -is [string]) { return $Value -ceq 'true' }
   return $Default
 }
 
-function ConvertTo-EdgeTargetsJson {
+# "removals[]" (not "targets[]") per the fleet's own naming rule - name
+# the array after what one element is: a removal record, not an upgrade
+# target. Per-record error is a STRING (or $null), not a nested object -
+# structured {code,message} classification lives only at the envelope
+# level. `reason` is set only for a record the safety guard skipped
+# (Attempted=$false) - contract-standards.md's "Path safety guard on
+# every delete" rule: never a hard failure, just a distinctly-flagged skip.
+function ConvertTo-EdgeRemovalsJson {
   param([array]$TargetResults)
   return @($TargetResults | ForEach-Object {
     [PSCustomObject]@{
@@ -427,42 +521,64 @@ function ConvertTo-EdgeTargetsJson {
       profile = $_.Profile
       path    = $_.Path
       ok      = $_.Ok
-      stderr  = $_.Stderr
+      error   = if ($_.Stderr) { $_.Stderr } else { $null }
+      reason  = if ($_.Reason) { $_.Reason } else { $null }
     }
   })
 }
 
+# Canonical envelope-level error shape is exactly {code, message} - no
+# stderr key (deprecated fleet-wide, see glow-template docs/reference/
+# uniformity-conventions.md D18). A removal record's own error text lives
+# in removals[].error (a different, still-real field) - see
+# ConvertTo-EdgeRemovalsJson above.
 function ConvertTo-EdgeErrorJson {
   param($ErrorResult)
   if (-not $ErrorResult) { return $null }
   return [PSCustomObject]@{
     code    = $ErrorResult.Code
     message = $ErrorResult.Message
-    stderr  = $ErrorResult.Stderr
   }
 }
 
+# Mirrors the success envelope's own full field list - whatever of these
+# the caller had already figured out before the failure is passed
+# through as-is; anything not yet reached is left at these "not yet
+# known" defaults instead of just being absent from a differently-shaped
+# object, so a caller never has to special-case a failure envelope's
+# shape vs. a success one's.
 function New-EdgeFailureEnvelope {
-  param([string]$StartTime, [bool]$DryRun, [string]$Code, [string]$Message)
+  param(
+    [string]$StartTime, [bool]$DryRun, [string]$Code, [string]$Message,
+    [string]$ExtensionId = $null,
+    [string]$RegistryAction = $null,
+    $OsMajor = $null,
+    [array]$Removals = @()
+  )
   Write-EdgeDiag "ERROR: ${Code}: $Message"
   $envelope = [PSCustomObject]@{
     os_family       = $Script:OsFamily
     script_version  = $Script:ScriptVersion
     status          = 'failure'
     changed         = $false
-    error           = [PSCustomObject]@{ code = $Code; message = $Message; stderr = '' }
+    error           = [PSCustomObject]@{ code = $Code; message = $Message }
     dry_run         = $DryRun
     start_time      = $StartTime
     end_time        = (Get-EdgeNowIso)
-    metadata        = [PSCustomObject]@{ hostname = $env:COMPUTERNAME; serial_number = '' }
-    extension_id    = $null
-    registry_action = $null
-    targets_found   = 0
-    targets_removed = 0
-    targets         = @()
+    metadata        = [PSCustomObject]@{ hostname = $env:COMPUTERNAME; serial_number = (Get-EdgeSerialNumber) }
+    extension_id    = $ExtensionId
+    registry_action = $RegistryAction
+    registry_path   = "$Script:RegistryPolicyPath\$Script:RegistryValueName"
+    os_major_version = $OsMajor
+    removals_found   = $Removals.Count
+    removals_removed = @($Removals | Where-Object { $_.Ok }).Count
+    removals         = (ConvertTo-EdgeRemovalsJson $Removals)
     edge_processes_closed = @()
   }
-  return ($envelope | ConvertTo-Json -Compress -Depth 8)
+  # Explicit -Depth, minimum 12 per fleet convention - ConvertTo-Json's
+  # default depth (2) silently truncates anything nested deeper with no
+  # warning.
+  return ($envelope | ConvertTo-Json -Compress -Depth 12)
 }
 
 function Invoke-RemoveEdgeExtension {
@@ -470,6 +586,15 @@ function Invoke-RemoveEdgeExtension {
 
   $startTime = Get-EdgeNowIso
   $dryRun = $true
+
+  # Initialized here (rather than at first assignment inside the try
+  # block) so the outer catch can still report whatever of these WAS
+  # figured out before an unhandled failure - see New-EdgeFailureEnvelope's
+  # own comment.
+  $extensionId = $null
+  $registryAction = $null
+  $osMajor = $null
+  $targetResults = @()
 
   try {
     $inputObj = $null
@@ -484,7 +609,8 @@ function Invoke-RemoveEdgeExtension {
     $extensionId = Get-EdgeProp $params 'extension_id' $null
     $extensionId = if ($null -eq $extensionId) { '' } else { ConvertTo-EdgeExtensionIdNormalized ([string]$extensionId) }
     if (-not (Test-EdgeExtensionId $extensionId)) {
-      return New-EdgeFailureEnvelope $startTime $dryRun 'INVALID_PARAMS' 'invalid or missing extension_id (expected 32 characters, a-p)'
+      return New-EdgeFailureEnvelope $startTime $dryRun 'INVALID_PARAMS' 'invalid or missing extension_id (expected 32 characters, a-p)' `
+        -ExtensionId $extensionId
     }
     $closeRunningEdge = ConvertTo-EdgeBool (Get-EdgeProp $params 'close_running_edge' $false) $false
 
@@ -513,10 +639,25 @@ function Invoke-RemoveEdgeExtension {
     $targets = @(Find-EdgeExtensionTargets $extensionId)
     $targetResults = @()
     foreach ($t in $targets) {
+      # Safety guard first, before EITHER the dry-run short-circuit or a
+      # real delete - contract-standards.md's "Path safety guard on every
+      # delete" rule: guard failure records a skip (Attempted=$false,
+      # Reason=failed_safety_guard), never a hard failure, and never
+      # aborts the rest of the run.
+      if (Test-EdgeReparsePointAncestor $t.ExtensionPath) {
+        Write-EdgeDiag "WARN: skipping $($t.ExtensionPath) - failed the reparse-point safety guard"
+        $targetResults += [PSCustomObject]@{
+          User = $t.User; Profile = $t.ProfileName; Path = $t.ExtensionPath
+          Attempted = $false; Ok = $false; Stderr = ''; PathExistsAfter = $true
+          Reason = 'failed_safety_guard'
+        }
+        continue
+      }
       if ($dryRun) {
         $targetResults += [PSCustomObject]@{
           User = $t.User; Profile = $t.ProfileName; Path = $t.ExtensionPath
           Attempted = $false; Ok = $false; Stderr = ''; PathExistsAfter = $true
+          Reason = $null
         }
         continue
       }
@@ -527,6 +668,7 @@ function Invoke-RemoveEdgeExtension {
         Attempted = $true; Ok = $ok
         Stderr = if ($ok) { '' } else { "Remove-Item failed for $($t.ExtensionPath)" }
         PathExistsAfter = $existsAfter
+        Reason = $null
       }
     }
 
@@ -555,17 +697,20 @@ function Invoke-RemoveEdgeExtension {
       registry_action = $registryAction
       registry_path   = "$Script:RegistryPolicyPath\$Script:RegistryValueName"
       os_major_version = $osMajor
-      targets_found   = $targets.Count
-      targets_removed = @($targetResults | Where-Object { $_.Attempted -and $_.Ok }).Count
-      targets         = (ConvertTo-EdgeTargetsJson $targetResults)
+      removals_found   = $targets.Count
+      removals_removed = @($targetResults | Where-Object { $_.Attempted -and $_.Ok }).Count
+      removals         = (ConvertTo-EdgeRemovalsJson $targetResults)
       edge_processes_closed = $edgeProcessesClosed
     }
 
-    $json = $envelope | ConvertTo-Json -Compress -Depth 8
+    # Explicit -Depth, minimum 12 per fleet convention - see
+    # New-EdgeFailureEnvelope's own comment on why.
+    $json = $envelope | ConvertTo-Json -Compress -Depth 12
     Write-EdgeDiag "RESULT: $json"
     return $json
   } catch {
-    return New-EdgeFailureEnvelope $startTime $dryRun 'UNHANDLED_ERROR' $_.Exception.Message
+    return New-EdgeFailureEnvelope $startTime $dryRun 'UNHANDLED_ERROR' $_.Exception.Message `
+      -ExtensionId $extensionId -RegistryAction $registryAction -OsMajor $osMajor -Removals $targetResults
   }
 }
 

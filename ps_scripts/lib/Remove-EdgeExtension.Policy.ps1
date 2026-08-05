@@ -115,33 +115,45 @@ function Set-EdgeExtensionSettingsBlocked {
 #   TargetResults  : array of @{ Attempted; Ok; Stderr; PathExistsAfter },
 #                    one per extension_id folder actually found on disk -
 #                    profiles where it was absent are never included here.
+#                    A target skipped by the safety guard (Reason =
+#                    'failed_safety_guard') has Attempted=$false and is
+#                    never counted as a failure here - per the fleet's own
+#                    "guard failure -> skipped, never abort the run" rule.
 #   DryRun         : bool
+#
+# Error code: the registry write and the on-disk deletions are two
+# genuinely distinct failure classes with two distinct registered codes
+# (glow-template docs/reference/uniformity-conventions.md's closed
+# error.code vocabulary) - POLICY_WRITE_FAILED vs DELETE_FAILED - rather
+# than one script-local catch-all. Registry is written first in the
+# actual execution order, so a registry failure takes priority (matches
+# the fleet's "top-level code = the FIRST failing thing's own
+# classification" rule) over a same-run on-disk failure.
 function Get-EdgeRunOutcome {
   param($RegistryAction, $RegistryResult, [array]$TargetResults, [bool]$DryRun)
 
-  $stderrParts = @()
-  $anyFailure = $false
+  $registryFailed = [bool]($RegistryAction -eq 'set' -and $RegistryResult -and $RegistryResult.Attempted -and -not $RegistryResult.Ok)
+  $failedTargets = @($TargetResults | Where-Object { $_.Attempted -and -not $_.Ok })
 
-  if ($RegistryAction -eq 'set' -and $RegistryResult -and $RegistryResult.Attempted -and -not $RegistryResult.Ok) {
-    $anyFailure = $true
-    if ($RegistryResult.Stderr) { $stderrParts += $RegistryResult.Stderr }
-  }
-  foreach ($t in $TargetResults) {
-    if ($t.Attempted -and -not $t.Ok) {
-      $anyFailure = $true
-      if ($t.Stderr) { $stderrParts += $t.Stderr }
-    }
-  }
-
-  if ($anyFailure) {
+  if ($registryFailed) {
+    $msg = 'failed to write ExtensionSettings registry policy'
+    if ($RegistryResult.Stderr) { $msg = "${msg}: $($RegistryResult.Stderr)" }
     return [PSCustomObject]@{
       Status  = 'failure'
       Changed = $false
-      Error   = [PSCustomObject]@{
-        Code    = 'EDGE_EXTENSION_REMOVE_FAILED'
-        Message = 'failed to enforce Edge extension removal'
-        Stderr  = ($stderrParts -join '; ')
-      }
+      Error   = [PSCustomObject]@{ Code = 'POLICY_WRITE_FAILED'; Message = $msg }
+    }
+  }
+  if ($failedTargets.Count -gt 0) {
+    # First failing target's own text, not an aggregate blob of every
+    # failure - matches the fleet's own row-failure propagation rule.
+    $first = $failedTargets[0]
+    $msg = 'failed to delete one or more Extensions folders'
+    if ($first.Stderr) { $msg = "${msg}: $($first.Stderr)" }
+    return [PSCustomObject]@{
+      Status  = 'failure'
+      Changed = $false
+      Error   = [PSCustomObject]@{ Code = 'DELETE_FAILED'; Message = $msg }
     }
   }
 

@@ -115,10 +115,20 @@ only, never errors, go to `C:\Windows\Temp\glow\rtr.txt`):
  "metadata":{"hostname":"...","serial_number":"..."},
  "extension_id":"aeblfdkhhhdcdjpifhhbdiojplfjncoa","registry_action":"set",
  "registry_path":"HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge\\ExtensionSettings",
- "os_major_version":10,"targets_found":1,"targets_removed":1,
- "targets":[{"user":"jdoe","profile":"Default","path":"...","ok":true,"stderr":""}],
+ "os_major_version":10,"removals_found":1,"removals_removed":1,
+ "removals":[{"user":"jdoe","profile":"Default","path":"...","ok":true,"error":null,"reason":null}],
  "edge_processes_closed":[]}
 ```
+
+`removals[]` (not `targets[]`) - named after what one element is, per this
+fleet's own array-naming convention for removal-family scripts (see
+`glow-template`'s `docs/reference/uniformity-conventions.md`). Each
+element's `error` is a string (or `null`), not a nested object -
+structured `{code, message}` classification lives only at the envelope
+level. `reason` is set only when the safety guard skipped that one path
+(currently just `"failed_safety_guard"`, when a symlink/junction is found
+anywhere in the target's ancestor chain) - that's always a skip, never a
+hard failure, and never aborts the rest of the run.
 
 `status` is one of:
 - `"success"` - something was actually enforced (registry written and/or a
@@ -126,8 +136,12 @@ only, never errors, go to `C:\Windows\Temp\glow\rtr.txt`):
 - `"skipped"` - either `dry_run: true`, or the machine was already fully
   compliant (extension not found anywhere, and already blocked in policy).
 - `"failure"` - the registry write or a folder deletion failed; see
-  `error.code` (`INVALID_PARAMS`, `EDGE_EXTENSION_REMOVE_FAILED`,
-  `UNHANDLED_ERROR`) and `error.stderr`.
+  `error.code` (`INVALID_PARAMS`, `POLICY_WRITE_FAILED`, `DELETE_FAILED`,
+  `UNHANDLED_ERROR` - the fleet's closed error-code vocabulary, not
+  script-local ones) and `error.message`. The envelope-level `error` object
+  is `{code, message}` only - no `stderr` key (deprecated fleet-wide); a
+  removal record's own failure text lives in that record's own `error`
+  field instead, a different field.
 
 A failure envelope carries the exact same field set as a success envelope
 (safe defaults for whatever wasn't reached yet), so a caller never has to
