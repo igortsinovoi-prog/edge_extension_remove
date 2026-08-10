@@ -67,6 +67,11 @@ Describe 'Remove-EdgeExtension.Runner' {
       # marker has already landed in $script:CallOrder, i.e. until
       # Stop-EdgeProcesses has actually run first.
       SimulateEdgeLock   = $false
+      # When > 0, Remove-EdgePath's mock fails this many attempts before
+      # succeeding - simulates a transient lock (AV/Defender scan, a not-
+      # yet-released handle) clearing on its own, which the built-in
+      # retry-once (shared-helpers-win.md #13) should absorb.
+      RemoveFailCount    = 0
     }
     $script:RelaunchLog = New-Object System.Collections.Generic.List[object]
     # Records the relative order mocked side effects actually fire in, so
@@ -100,6 +105,10 @@ Describe 'Remove-EdgeExtension.Runner' {
       $script:RemoveLog.Add($Path)
       $script:CallOrder.Add('remove')
       if ($script:MockConfig.SimulateEdgeLock -and -not $script:CallOrder.Contains('close')) {
+        return $false
+      }
+      if ($script:MockConfig.RemoveFailCount -gt 0) {
+        $script:MockConfig.RemoveFailCount--
         return $false
       }
       if (-not $script:MockConfig.RemoveOk) { return $false }
@@ -483,6 +492,29 @@ Describe 'Remove-EdgeExtension.Runner' {
       $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
       $env.removals[0].partial_delete | Should -BeFalse
       $env.removals[0].remaining_paths.Count | Should -Be 0
+    }
+
+    It 'a transient delete failure succeeds on the built-in retry (shared-helpers-win.md #13: one retry, scoped to the target)' {
+      Seed-InstalledExtension
+      $script:MockConfig.RemoveFailCount = 1
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.status | Should -Be 'success'
+      $env.removals_removed | Should -Be 1
+      $env.removals[0].partial_delete | Should -BeFalse
+      # Two attempts logged for the same path: the first (failed) one and
+      # the retry that succeeded - not a single blind attempt.
+      @($script:RemoveLog | Where-Object { $_ -eq $script:JdoeExtPath }).Count | Should -Be 2
+    }
+
+    It 'a delete that still fails after the retry -> reports failure, exactly two attempts made (not an unbounded retry loop)' {
+      Seed-InstalledExtension
+      $script:MockConfig.RemoveOk = $false
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.status | Should -Be 'failure'
+      $env.error.code | Should -Be 'DELETE_FAILED'
+      @($script:RemoveLog | Where-Object { $_ -eq $script:JdoeExtPath }).Count | Should -Be 2
     }
 
     It 'a target under a symlinked/junctioned ancestor is skipped by the safety guard, never deleted, never a hard failure' {

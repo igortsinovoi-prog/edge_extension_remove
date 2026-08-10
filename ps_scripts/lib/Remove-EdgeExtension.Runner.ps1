@@ -666,6 +666,20 @@ function Invoke-RemoveEdgeExtension {
         continue
       }
       $ok = Remove-EdgePath $t.ExtensionPath
+      if (-not $ok) {
+        # One retry, scoped to THIS target only - shared-helpers-win.md
+        # #13 / ps-action-script-standards.md's "Kill -> wait -> delete ->
+        # retry-once" canon: a transient AV/Defender lock can clear within
+        # a second, and a blind single-attempt delete would otherwise
+        # report DELETE_FAILED for something that would have succeeded a
+        # moment later. Deliberately no kill step here (unlike the
+        # canonical form) - this script's own dedicated close_running_edge
+        # feature is the intended lever for "Edge itself holds this file
+        # open," already run once before this loop; a second blind
+        # kill-by-name here would just repeat that, not add anything.
+        Start-Sleep -Seconds 1
+        $ok = Remove-EdgePath $t.ExtensionPath
+      }
       $existsAfter = Test-EdgePathExists $t.ExtensionPath
       # contract-standards.md's multi-target removal payload convention:
       # a failed delete reports partial_delete (does the target still
