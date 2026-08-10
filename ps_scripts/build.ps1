@@ -22,6 +22,7 @@ Get-ChildItem -Path $LibDir -Filter '*.Policy.ps1' | ForEach-Object {
 
   $output = Join-Path $DistDir "$base.ps1"
   $header = @(
+    '#Requires -Version 5.1'
     '# GENERATED FILE - DO NOT EDIT.'
     '# Built by ps_scripts/build.ps1 from:'
     "#   lib/$base.Policy.ps1 (decision logic, unit tested under Pester)"

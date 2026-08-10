@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 # GENERATED FILE - DO NOT EDIT.
 # Built by ps_scripts/build.sh from:
 #   lib/Remove-EdgeExtension.Policy.ps1 (decision logic, unit tested under Pester)
@@ -36,6 +37,23 @@
 # into the deployed single-file script dist/Remove-EdgeExtension.ps1 via
 # ps_scripts/build.ps1 / build.sh.
 # =====================================================================
+
+# glow-template docs/reference/ps-action-script-standards.md's mandatory
+# strict-mode header - placed here (not Runner.ps1) since this file is
+# concatenated first into the deployed script and is also dot-sourced
+# standalone under Pester, so both need it exactly once, at the very top,
+# before anything else runs. StrictMode turns silent $null-miscomputation
+# bugs (undeclared variable reads, missing-property access) into loud
+# PropertyNotFoundException/RuntimeException instead - see the array-
+# unrolling gotcha this exact class of bug can mask. ErrorActionPreference
+# = Stop is what makes a non-terminating cmdlet error actually throw into
+# the single top-level try/catch in Invoke-RemoveEdgeExtension, rather than
+# silently continuing past a failed step. Warning/ProgressPreference
+# silenced so neither leaks into RTR's stdout capture.
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$WarningPreference     = 'SilentlyContinue'
+$ProgressPreference    = 'SilentlyContinue'
 
 # Chromium/Edge extension ids: exactly 32 characters from the a-p alphabet
 # (base16 digits mapped to letters). The on-disk Extensions\<id> folder name
@@ -130,7 +148,7 @@ function Set-EdgeExtensionSettingsBlocked {
   } else {
     $obj | Add-Member -NotePropertyName $ExtensionId -NotePropertyValue $entry
   }
-  return ($obj | ConvertTo-Json -Compress -Depth 8)
+  return ($obj | ConvertTo-Json -Compress -Depth 12)
 }
 
 # Aggregates the registry-policy result and every discovered on-disk
@@ -505,12 +523,18 @@ function Stop-EdgeProcesses {
     Invoke-EdgeCloseMainWindow $processId
   }
   $waited = 0
-  while ((@(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ }).Count -gt 0 -and $waited -lt 5) {
+  # @() wraps the WHOLE pipeline result, not just Get-EdgeProcessIds's own
+  # call - Where-Object filtering down to exactly 0 or 1 matches collapses
+  # its own output to $null/a bare scalar regardless of what fed into it,
+  # and a bare scalar has no .Count at all under Set-StrictMode (confirmed
+  # real: this exact line threw PropertyNotFoundException against a real
+  # single-remaining-process case once StrictMode was turned on).
+  while (@(@(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ }).Count -gt 0 -and $waited -lt 5) {
     Start-Sleep -Seconds 1
     $waited++
   }
 
-  $stillRunning = @(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ }
+  $stillRunning = @(@(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ })
   $stopped = @()
   foreach ($processId in $pids) {
     if ($stillRunning -contains $processId) {

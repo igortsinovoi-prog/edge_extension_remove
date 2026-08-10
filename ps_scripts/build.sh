@@ -30,6 +30,7 @@ mkdir -p "$DIST_DIR"
 
 OUTPUT="$DIST_DIR/$BASE.ps1"
 {
+  printf '#Requires -Version 5.1\r\n'
   printf '# GENERATED FILE - DO NOT EDIT.\r\n'
   printf '# Built by ps_scripts/build.sh from:\r\n'
   printf '#   lib/%s.Policy.ps1 (decision logic, unit tested under Pester)\r\n' "$BASE"

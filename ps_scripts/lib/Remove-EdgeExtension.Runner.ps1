@@ -289,12 +289,18 @@ function Stop-EdgeProcesses {
     Invoke-EdgeCloseMainWindow $processId
   }
   $waited = 0
-  while ((@(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ }).Count -gt 0 -and $waited -lt 5) {
+  # @() wraps the WHOLE pipeline result, not just Get-EdgeProcessIds's own
+  # call - Where-Object filtering down to exactly 0 or 1 matches collapses
+  # its own output to $null/a bare scalar regardless of what fed into it,
+  # and a bare scalar has no .Count at all under Set-StrictMode (confirmed
+  # real: this exact line threw PropertyNotFoundException against a real
+  # single-remaining-process case once StrictMode was turned on).
+  while (@(@(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ }).Count -gt 0 -and $waited -lt 5) {
     Start-Sleep -Seconds 1
     $waited++
   }
 
-  $stillRunning = @(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ }
+  $stillRunning = @(@(Get-EdgeProcessIds) | Where-Object { $pids -contains $_ })
   $stopped = @()
   foreach ($processId in $pids) {
     if ($stillRunning -contains $processId) {
