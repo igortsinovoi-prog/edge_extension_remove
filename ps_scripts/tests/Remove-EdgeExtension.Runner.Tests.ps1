@@ -49,6 +49,12 @@ Describe 'Remove-EdgeExtension.Runner' {
     $script:StopProcessLog = New-Object System.Collections.Generic.List[object]
     $script:ExistingPaths = New-Object 'System.Collections.Generic.HashSet[string]'
     $script:DirectoryPaths = New-Object 'System.Collections.Generic.HashSet[string]'
+    # Paths a test wants Test-EdgeDirectoryAccessible's mock to report as
+    # access-denied (rtr-capabilities-and-limits.md rule 3) rather than
+    # simply absent - separate from DirectoryPaths/ExistingPaths so a test
+    # can simulate "exists but access denied" and "genuinely absent" as
+    # the two distinct real-world outcomes they are.
+    $script:AccessDeniedPaths = New-Object 'System.Collections.Generic.HashSet[string]'
     $script:ChildDirNames = @{}
     $script:MockConfig = [PSCustomObject]@{
       RemoveOk           = $true
@@ -76,6 +82,13 @@ Describe 'Remove-EdgeExtension.Runner' {
     Mock Test-EdgeDirectoryExists {
       param($Path)
       return $script:DirectoryPaths.Contains($Path)
+    }
+    Mock Test-EdgeDirectoryAccessible {
+      param($Path)
+      if ($script:AccessDeniedPaths.Contains($Path)) {
+        return [PSCustomObject]@{ Exists = $false; AccessDenied = $true }
+      }
+      return [PSCustomObject]@{ Exists = $script:DirectoryPaths.Contains($Path); AccessDenied = $false }
     }
     Mock Get-EdgeChildDirectoryNames {
       param($Path)
@@ -163,11 +176,13 @@ Describe 'Remove-EdgeExtension.Runner' {
   Context 'Find-EdgeExtensionTargets' {
     It 'finds an extension installed in a real user profile' {
       Seed-InstalledExtension
-      $targets = @(Find-EdgeExtensionTargets $script:ExtId)
+      $discovery = Find-EdgeExtensionTargets $script:ExtId
+      $targets = @($discovery.Targets)
       $targets.Count | Should -Be 1
       $targets[0].User | Should -Be 'jdoe'
       $targets[0].ProfileName | Should -Be 'Default'
       $targets[0].ExtensionPath | Should -Be $script:JdoeExtPath
+      $discovery.AccessDeniedPaths.Count | Should -Be 0
     }
 
     It 'skips reserved pseudo-profiles like Default and Public' {
@@ -175,7 +190,7 @@ Describe 'Remove-EdgeExtension.Runner' {
       $script:ChildDirNames['C:\Users'] = @('Default', 'Public', 'jdoe')
       # No Edge User Data dir seeded for jdoe -> nothing found, but must not
       # even attempt Default/Public.
-      $targets = @(Find-EdgeExtensionTargets $script:ExtId)
+      $targets = @((Find-EdgeExtensionTargets $script:ExtId).Targets)
       $targets.Count | Should -Be 0
     }
 
@@ -185,7 +200,7 @@ Describe 'Remove-EdgeExtension.Runner' {
       $script:ChildDirNames['C:\Users\jdoe\AppData\Local\Microsoft\Edge\User Data'] = @('Default', 'Profile 1')
       [void]$script:DirectoryPaths.Add($secondPath)
       [void]$script:ExistingPaths.Add($secondPath)
-      $targets = @(Find-EdgeExtensionTargets $script:ExtId)
+      $targets = @((Find-EdgeExtensionTargets $script:ExtId).Targets)
       $targets.Count | Should -Be 2
     }
 
@@ -194,8 +209,32 @@ Describe 'Remove-EdgeExtension.Runner' {
       $script:ChildDirNames['C:\Users'] = @('jdoe')
       [void]$script:DirectoryPaths.Add('C:\Users\jdoe\AppData\Local\Microsoft\Edge\User Data')
       $script:ChildDirNames['C:\Users\jdoe\AppData\Local\Microsoft\Edge\User Data'] = @('Default')
-      $targets = @(Find-EdgeExtensionTargets $script:ExtId)
+      $targets = @((Find-EdgeExtensionTargets $script:ExtId).Targets)
       $targets.Count | Should -Be 0
+    }
+
+    It 'a user data dir that exists but is access-denied is reported distinctly, not silently treated as absent (rtr-capabilities-and-limits.md rule 3)' {
+      [void]$script:DirectoryPaths.Add('C:\Users')
+      $script:ChildDirNames['C:\Users'] = @('jdoe')
+      $userDataDir = 'C:\Users\jdoe\AppData\Local\Microsoft\Edge\User Data'
+      [void]$script:AccessDeniedPaths.Add($userDataDir)
+      $discovery = Find-EdgeExtensionTargets $script:ExtId
+      @($discovery.Targets).Count | Should -Be 0
+      $discovery.AccessDeniedPaths | Should -Contain $userDataDir
+    }
+
+    It 'an extension folder that exists but is access-denied is reported distinctly, and does not block other, accessible targets from being found' {
+      Seed-InstalledExtension
+      $secondUserExtPath = 'C:\Users\bsmith\AppData\Local\Microsoft\Edge\User Data\Default\Extensions\' + $script:ExtId
+      $script:ChildDirNames['C:\Users'] = @('jdoe', 'bsmith')
+      [void]$script:DirectoryPaths.Add('C:\Users\bsmith\AppData\Local\Microsoft\Edge\User Data')
+      $script:ChildDirNames['C:\Users\bsmith\AppData\Local\Microsoft\Edge\User Data'] = @('Default')
+      [void]$script:AccessDeniedPaths.Add($secondUserExtPath)
+      $discovery = Find-EdgeExtensionTargets $script:ExtId
+      $targets = @($discovery.Targets)
+      $targets.Count | Should -Be 1
+      $targets[0].User | Should -Be 'jdoe'
+      $discovery.AccessDeniedPaths | Should -Contain $secondUserExtPath
     }
   }
 
@@ -413,6 +452,39 @@ Describe 'Remove-EdgeExtension.Runner' {
       $env.removals[0].error | Should -Match 'Remove-Item failed'
     }
 
+    It 'on-disk removal failure -> the failed record reports partial_delete true and a remaining_paths array (contract-standards.md multi-target removal payload convention)' {
+      Seed-InstalledExtension
+      $script:MockConfig.RemoveOk = $false
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      # The mocked target path still exists (Remove-EdgePath never
+      # actually removed it from $script:ExistingPaths since RemoveOk is
+      # false) - partial_delete reflects that faithfully. remaining_paths
+      # is a real Get-ChildItem -Recurse against that path; since the
+      # mock has no real backing directory on disk, it comes back empty
+      # here - a real run against a real partially-deleted folder would
+      # list whatever survived.
+      $env.removals[0].partial_delete | Should -BeTrue
+      , $env.removals[0].remaining_paths | Should -BeOfType [array]
+    }
+
+    It 'successful on-disk removal -> partial_delete false, remaining_paths empty' {
+      Seed-InstalledExtension
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.removals[0].partial_delete | Should -BeFalse
+      $env.removals[0].remaining_paths.Count | Should -Be 0
+    }
+
+    It 'a target skipped by the safety guard -> partial_delete false, remaining_paths empty (never attempted a delete at all)' {
+      Seed-InstalledExtension
+      Mock Test-EdgeReparsePointAncestor { $true }
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.removals[0].partial_delete | Should -BeFalse
+      $env.removals[0].remaining_paths.Count | Should -Be 0
+    }
+
     It 'a target under a symlinked/junctioned ancestor is skipped by the safety guard, never deleted, never a hard failure' {
       Seed-InstalledExtension
       Mock Test-EdgeReparsePointAncestor { $true }
@@ -433,6 +505,27 @@ Describe 'Remove-EdgeExtension.Runner' {
       $raw | Should -Match '"registry_action"'
       $raw | Should -Match '"removals_found"'
       $raw | Should -Not -Match '"OsFamily"'
+    }
+
+    It 'a permission-denied user profile is reported in access_denied_paths, distinct from a genuinely absent one (rtr-capabilities-and-limits.md rule 3)' {
+      [void]$script:DirectoryPaths.Add('C:\Users')
+      $script:ChildDirNames['C:\Users'] = @('jdoe')
+      $userDataDir = 'C:\Users\jdoe\AppData\Local\Microsoft\Edge\User Data'
+      [void]$script:AccessDeniedPaths.Add($userDataDir)
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.access_denied_paths | Should -Contain $userDataDir
+      # Not silently folded into "not found" - removals_found stays 0
+      # (nothing WAS found), the denial is its own distinct signal.
+      $env.removals_found | Should -Be 0
+    }
+
+    It 'access_denied_paths is present and empty when nothing was denied - never absent from the envelope' {
+      Seed-InstalledExtension
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.PSObject.Properties.Name | Should -Contain 'access_denied_paths'
+      @($env.access_denied_paths).Count | Should -Be 0
     }
 
     # PowerShell's own ConvertTo-Json collapses a nested array property down

@@ -187,27 +187,78 @@ function Get-EdgeUserDataDir {
   return "C:\Users\$User\AppData\Local\Microsoft\Edge\User Data"
 }
 
-# Returns one entry per local-user + Edge-profile combination where
-# Extensions\<ExtensionId> actually exists on disk. Profiles/users where it's
-# absent are never included - see Get-EdgeRunOutcome's TargetResults contract.
+# Test-Path/Test-EdgeDirectoryExists both return $false for BOTH
+# "genuinely absent" and "exists but access denied"
+# (glow-template docs/reference/rtr-capabilities-and-limits.md rule 3) -
+# collapsing those in Find-EdgeExtensionTargets below would mean a
+# permission-denied profile directory looks identical to "this user has
+# no Edge profile at all," so a genuinely-installed extension sitting
+# behind it could be silently skipped and reported as fully
+# removed/never-existed. Mirrors vscode_extension_manager's own
+# Test-VSCodePathAccess shape (Exists/AccessDenied), not a fleet-wide
+# shared function per se (docs/reference/shared-helpers-win.md's own
+# "copy-paste, not import" rule), but the same job.
+function Test-EdgeDirectoryAccessible {
+  param([string]$Path)
+  try {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    return [PSCustomObject]@{ Exists = [bool]$item.PSIsContainer; AccessDenied = $false }
+  } catch [System.UnauthorizedAccessException] {
+    return [PSCustomObject]@{ Exists = $false; AccessDenied = $true }
+  } catch {
+    return [PSCustomObject]@{ Exists = $false; AccessDenied = $false }
+  }
+}
+
+# User enumeration is a plain Get-ChildItem -Directory scan of C:\Users
+# (Test-EdgeRealUserProfileName filters reserved/dot-prefixed names),
+# deliberately simpler than the fleet's own Win32_UserProfile canon
+# (glow-template docs/reference/shared-helpers-win.md #9) - that helper's
+# own hard-won gotcha (a $env:USERPROFILE fallback silently resolving to
+# SYSTEM's own machine profile under real RTR) does not apply here: this
+# function has no single-profile fallback path at all, it always sweeps
+# every real C:\Users entry uniformly, every run. A stale leftover folder
+# from a since-deleted profile would cost one wasted (and harmless) scan
+# of a folder that will not have the extension, not a wrong result.
+#
+# Returns { Targets; AccessDeniedPaths }. Targets: one entry per local-user
+# + Edge-profile combination where Extensions\<ExtensionId> actually
+# exists on disk - profiles/users where it's genuinely absent are never
+# included, see Get-EdgeRunOutcome's TargetResults contract.
+# AccessDeniedPaths: every path this run could not even confirm
+# absent-vs-present for (permission denied) - reported in the envelope
+# distinct from "not found" rather than silently folded into it.
 function Find-EdgeExtensionTargets {
   param([string]$ExtensionId)
   $results = @()
+  $accessDenied = @()
   $userNames = @(Get-EdgeChildDirectoryNames 'C:\Users')
   foreach ($user in $userNames) {
     if (-not (Test-EdgeRealUserProfileName $user)) { continue }
     $userDataDir = Get-EdgeUserDataDir $user
-    if (-not (Test-EdgeDirectoryExists $userDataDir)) { continue }
+    $userDataAccess = Test-EdgeDirectoryAccessible $userDataDir
+    if ($userDataAccess.AccessDenied) {
+      Write-EdgeDiag "WARN: access denied checking ${userDataDir} - cannot confirm whether $user has this extension installed"
+      $accessDenied += $userDataDir
+      continue
+    }
+    if (-not $userDataAccess.Exists) { continue }
     $profileNames = @(Get-EdgeChildDirectoryNames $userDataDir)
     foreach ($profileName in $profileNames) {
       if (-not (Test-EdgeProfileFolderName $profileName)) { continue }
       $extPath = Join-Path (Join-Path $userDataDir $profileName) "Extensions\$ExtensionId"
-      if (Test-EdgeDirectoryExists $extPath) {
+      $extAccess = Test-EdgeDirectoryAccessible $extPath
+      if ($extAccess.AccessDenied) {
+        Write-EdgeDiag "WARN: access denied checking ${extPath} - cannot confirm whether it holds the extension"
+        $accessDenied += $extPath
+        continue
+      }
+      if ($extAccess.Exists) {
         $results += [PSCustomObject]@{ User = $user; ProfileName = $profileName; ExtensionPath = $extPath }
       }
     }
   }
-  return $results
+  return [PSCustomObject]@{ Targets = $results; AccessDeniedPaths = $accessDenied }
 }
 
 # ===== Section 5: Optional - close running Edge so the removal is visible
@@ -404,6 +455,13 @@ function ConvertTo-EdgeRemovalsJson {
       ok      = $_.Ok
       error   = if ($_.Stderr) { $_.Stderr } else { $null }
       reason  = if ($_.Reason) { $_.Reason } else { $null }
+      # contract-standards.md's multi-target removal payload convention -
+      # detail fields on a failed record, never the top-level error. Read
+      # via Get-EdgeProp (strict-mode-safe: a record that predates these
+      # fields, e.g. an older test fixture, defaults cleanly instead of
+      # throwing PropertyNotFoundException under Set-StrictMode).
+      partial_delete  = Get-EdgeProp $_ 'PartialDelete' $false
+      remaining_paths = @(Get-EdgeProp $_ 'RemainingPaths' @())
     }
   })
 }
@@ -422,29 +480,33 @@ function ConvertTo-EdgeErrorJson {
   }
 }
 
-# Mirrors the success envelope's own full field list - whatever of these
-# the caller had already figured out before the failure is passed
-# through as-is; anything not yet reached is left at these "not yet
-# known" defaults instead of just being absent from a differently-shaped
-# object, so a caller never has to special-case a failure envelope's
-# shape vs. a success one's.
-function New-EdgeFailureEnvelope {
+# THE single envelope-construction site (glow-template docs/reference/
+# code-style-guide.md section 5's own hard rule: "one envelope/target-
+# result BUILDER function per script, called at every construction site -
+# never a repeated inline object literal"). Both the success path
+# (Invoke-RemoveEdgeExtension) and the failure path
+# (New-EdgeFailureEnvelope, below) call this - neither builds its own
+# independent [PSCustomObject] literal - so the two shapes cannot drift
+# apart from each other the way a second hand-written literal always
+# eventually does (a field added to one and forgotten in the other).
+function New-EdgeEnvelope {
   param(
-    [string]$StartTime, [bool]$DryRun, [string]$Code, [string]$Message,
+    [string]$Status, [bool]$Changed, $ErrorValue,
+    [string]$StartTime, [bool]$DryRun,
     [string]$ExtensionId = $null,
     [string]$RegistryAction = $null,
     $OsMajor = $null,
     [array]$Removals = @(),
     [array]$EdgeProcessesClosed = @(),
-    [bool]$EdgeRelaunched = $false
+    [bool]$EdgeRelaunched = $false,
+    [array]$AccessDeniedPaths = @()
   )
-  Write-EdgeDiag "ERROR: ${Code}: $Message"
-  $envelope = [PSCustomObject]@{
+  return [PSCustomObject]@{
     os_family       = $Script:OsFamily
     script_version  = $Script:ScriptVersion
-    status          = 'failure'
-    changed         = $false
-    error           = [PSCustomObject]@{ code = $Code; message = $Message }
+    status          = $Status
+    changed         = $Changed
+    error           = $ErrorValue
     dry_run         = $DryRun
     start_time      = $StartTime
     end_time        = (Get-EdgeNowIso)
@@ -458,7 +520,38 @@ function New-EdgeFailureEnvelope {
     removals         = @(ConvertTo-EdgeRemovalsJson $Removals)
     edge_processes_closed = @($EdgeProcessesClosed)
     edge_relaunched  = $EdgeRelaunched
+    # rtr-capabilities-and-limits.md rule 3: absent and access-denied must
+    # never collapse into the same signal - this is the distinct "we
+    # could not even confirm absence" list, always present (empty when
+    # nothing was denied), never folded into removals_found/skipped.
+    access_denied_paths = @($AccessDeniedPaths)
   }
+}
+
+# Mirrors the success envelope's own full field list - whatever of these
+# the caller had already figured out before the failure is passed
+# through as-is; anything not yet reached is left at these "not yet
+# known" defaults instead of just being absent from a differently-shaped
+# object, so a caller never has to special-case a failure envelope's
+# shape vs. a success one's. Guaranteed by construction now: this and the
+# success path both build via New-EdgeEnvelope above.
+function New-EdgeFailureEnvelope {
+  param(
+    [string]$StartTime, [bool]$DryRun, [string]$Code, [string]$Message,
+    [string]$ExtensionId = $null,
+    [string]$RegistryAction = $null,
+    $OsMajor = $null,
+    [array]$Removals = @(),
+    [array]$EdgeProcessesClosed = @(),
+    [bool]$EdgeRelaunched = $false,
+    [array]$AccessDeniedPaths = @()
+  )
+  Write-EdgeDiag "ERROR: ${Code}: $Message"
+  $envelope = New-EdgeEnvelope -Status 'failure' -Changed $false `
+    -ErrorValue ([PSCustomObject]@{ code = $Code; message = $Message }) `
+    -StartTime $StartTime -DryRun $DryRun -ExtensionId $ExtensionId -RegistryAction $RegistryAction `
+    -OsMajor $OsMajor -Removals $Removals -EdgeProcessesClosed $EdgeProcessesClosed -EdgeRelaunched $EdgeRelaunched `
+    -AccessDeniedPaths $AccessDeniedPaths
   # Explicit -Depth, minimum 12 per fleet convention - ConvertTo-Json's
   # default depth (2) silently truncates anything nested deeper with no
   # warning.
@@ -481,6 +574,7 @@ function Invoke-RemoveEdgeExtension {
   $targetResults = @()
   $edgeProcessesClosed = @()
   $edgeExecutablePaths = @()
+  $accessDeniedPaths = @()
 
   try {
     $inputObj = $null
@@ -524,7 +618,9 @@ function Invoke-RemoveEdgeExtension {
     # --- Discover on-disk targets first: closing Edge is only worth doing
     # if there's actually something to delete, and only Edge itself can be
     # holding a lock on its own extension files. ---
-    $targets = @(Find-EdgeExtensionTargets $extensionId)
+    $discovery = Find-EdgeExtensionTargets $extensionId
+    $targets = @($discovery.Targets)
+    $accessDeniedPaths = @($discovery.AccessDeniedPaths)
 
     # --- Close Edge BEFORE deleting, not after a successful delete: the
     # whole point of this opt-in feature is that a running Edge can hold
@@ -557,7 +653,7 @@ function Invoke-RemoveEdgeExtension {
         $targetResults += [PSCustomObject]@{
           User = $t.User; Profile = $t.ProfileName; Path = $t.ExtensionPath
           Attempted = $false; Ok = $false; Stderr = ''; PathExistsAfter = $true
-          Reason = 'failed_safety_guard'
+          Reason = 'failed_safety_guard'; PartialDelete = $false; RemainingPaths = @()
         }
         continue
       }
@@ -565,18 +661,36 @@ function Invoke-RemoveEdgeExtension {
         $targetResults += [PSCustomObject]@{
           User = $t.User; Profile = $t.ProfileName; Path = $t.ExtensionPath
           Attempted = $false; Ok = $false; Stderr = ''; PathExistsAfter = $true
-          Reason = $null
+          Reason = $null; PartialDelete = $false; RemainingPaths = @()
         }
         continue
       }
       $ok = Remove-EdgePath $t.ExtensionPath
       $existsAfter = Test-EdgePathExists $t.ExtensionPath
+      # contract-standards.md's multi-target removal payload convention:
+      # a failed delete reports partial_delete (does the target still
+      # exist at all) + remaining_paths (what specifically survived
+      # inside it) - an operator reading DELETE_FAILED needs to know
+      # whether Remove-Item -Recurse got partway through or never started,
+      # not just that it failed. Only computed on actual failure - a
+      # recursive listing is wasted work (and a second scan of whatever
+      # AV/locking already made this slow) on the success path, where
+      # both fields are always false/empty anyway.
+      $partialDelete = $false
+      $remainingPaths = @()
+      if (-not $ok -and $existsAfter) {
+        $partialDelete = $true
+        $remainingPaths = @(
+          Get-ChildItem -LiteralPath $t.ExtensionPath -Recurse -Force -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty FullName
+        )
+      }
       $targetResults += [PSCustomObject]@{
         User = $t.User; Profile = $t.ProfileName; Path = $t.ExtensionPath
         Attempted = $true; Ok = $ok
         Stderr = if ($ok) { '' } else { "Remove-Item failed for $($t.ExtensionPath)" }
         PathExistsAfter = $existsAfter
-        Reason = $null
+        Reason = $null; PartialDelete = $partialDelete; RemainingPaths = $remainingPaths
       }
     }
 
@@ -587,26 +701,11 @@ function Invoke-RemoveEdgeExtension {
     # Invoke-EdgeRelaunch's own comments.
     $edgeRelaunched = Invoke-EdgeRelaunch $edgeExecutablePaths
 
-    $envelope = [PSCustomObject]@{
-      os_family       = $Script:OsFamily
-      script_version  = $Script:ScriptVersion
-      status          = $outcome.Status
-      changed         = $outcome.Changed
-      error           = (ConvertTo-EdgeErrorJson $outcome.Error)
-      dry_run         = $dryRun
-      start_time      = $startTime
-      end_time        = (Get-EdgeNowIso)
-      metadata        = [PSCustomObject]@{ hostname = $env:COMPUTERNAME; serial_number = (Get-EdgeSerialNumber) }
-      extension_id    = $extensionId
-      registry_action = $registryAction
-      registry_path   = "$Script:RegistryPolicyPath\$Script:RegistryValueName"
-      os_major_version = $osMajor
-      removals_found   = $targets.Count
-      removals_removed = @($targetResults | Where-Object { $_.Attempted -and $_.Ok }).Count
-      removals         = @(ConvertTo-EdgeRemovalsJson $targetResults)
-      edge_processes_closed = $edgeProcessesClosed
-      edge_relaunched  = $edgeRelaunched
-    }
+    $envelope = New-EdgeEnvelope -Status $outcome.Status -Changed $outcome.Changed `
+      -ErrorValue (ConvertTo-EdgeErrorJson $outcome.Error) `
+      -StartTime $startTime -DryRun $dryRun -ExtensionId $extensionId -RegistryAction $registryAction `
+      -OsMajor $osMajor -Removals $targetResults -EdgeProcessesClosed $edgeProcessesClosed `
+      -EdgeRelaunched $edgeRelaunched -AccessDeniedPaths $accessDeniedPaths
 
     # Explicit -Depth, minimum 12 per fleet convention - see
     # New-EdgeFailureEnvelope's own comment on why.
@@ -623,7 +722,7 @@ function Invoke-RemoveEdgeExtension {
     $edgeRelaunched = Invoke-EdgeRelaunch $edgeExecutablePaths
     return New-EdgeFailureEnvelope $startTime $dryRun 'UNHANDLED_ERROR' $_.Exception.Message `
       -ExtensionId $extensionId -RegistryAction $registryAction -OsMajor $osMajor -Removals $targetResults `
-      -EdgeProcessesClosed $edgeProcessesClosed -EdgeRelaunched $edgeRelaunched
+      -EdgeProcessesClosed $edgeProcessesClosed -EdgeRelaunched $edgeRelaunched -AccessDeniedPaths $accessDeniedPaths
   }
 }
 
