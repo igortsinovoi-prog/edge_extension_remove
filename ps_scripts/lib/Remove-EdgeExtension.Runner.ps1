@@ -212,15 +212,48 @@ function Find-EdgeExtensionTargets {
 
 # ===== Section 5: Optional - close running Edge so the removal is visible
 # immediately, instead of waiting for the user's next natural browser
-# restart. Off by default (close_running_edge=false): forcibly killing a
-# user's browser can lose open tabs/unsaved form data, so this is opt-in,
-# never automatic. No relaunch is attempted - unlike an IDE, silently
-# reopening someone's browser is more surprising than leaving it closed.
+# restart, AND so a running Edge can't hold its own extension files open
+# and make Remove-Item fail. Off by default (close_running_edge=false):
+# forcibly killing a user's browser can lose open tabs/unsaved form data,
+# so this is opt-in, never automatic. Closed BEFORE the on-disk delete
+# loop runs (not after), and relaunched afterward regardless of whether
+# the delete itself succeeded - see Invoke-RemoveEdgeExtension and
+# Invoke-EdgeRelaunch below.
+#
+# Real-world caveat: under an actual RTR run this script executes as
+# SYSTEM (see this file's own header, "Never impersonates a user"), and a
+# process SYSTEM starts lands in Session 0 - invisible to any
+# interactively logged-on user. So the relaunch step cannot visibly "give
+# the user their browser back" in that context; it only does so when this
+# script is itself already running in the interactive user's own session
+# (e.g. this repo's own SSH-based real-world test harness). This is a
+# real, currently-unsolved limitation, not a bug - solving it for real
+# RTR would require the same per-user impersonation this file already
+# deliberately avoids doing for file deletion.
 function Get-EdgeProcessIds {
   try {
     return @(
       Get-CimInstance -ClassName Win32_Process -Filter "Name = 'msedge.exe'" -ErrorAction Stop |
         ForEach-Object { $_.ProcessId }
+    )
+  } catch {
+    return @()
+  }
+}
+
+# Captured as its own function (rather than folding ExecutablePath into
+# Get-EdgeProcessIds's own return shape) so every existing caller/test of
+# Get-EdgeProcessIds keeps its current plain-pid-array contract unchanged.
+# Used only to know what to relaunch after Stop-EdgeProcesses closes
+# whatever this returned - called BEFORE closing, since after closing
+# there is no running msedge.exe left to query the path from.
+function Get-EdgeProcessExecutablePaths {
+  try {
+    return @(
+      Get-CimInstance -ClassName Win32_Process -Filter "Name = 'msedge.exe'" -ErrorAction Stop |
+        ForEach-Object { $_.ExecutablePath } |
+        Where-Object { $_ } |
+        Select-Object -Unique
     )
   } catch {
     return @()
@@ -277,6 +310,42 @@ function Stop-EdgeProcesses {
   return $stopped
 }
 
+# Best-effort relaunch of whatever Edge binaries Get-EdgeProcessExecutablePaths
+# found running right before Stop-EdgeProcesses closed them. Called from
+# BOTH Invoke-RemoveEdgeExtension's normal return path and its outer catch
+# block, so a mid-run exception (e.g. mid-way through the delete loop)
+# still gets a relaunch attempt instead of silently leaving Edge closed
+# with nothing ever trying to reopen it. Deliberately unconditional on
+# whether the deletion itself succeeded - see Section 5's own comment for
+# why. Never throws; a failed relaunch is logged and just means Edge
+# stays closed.
+#
+# WMI/CIM Win32_Process::Create, not Start-Process: a process started via
+# Start-Process is a child of THIS script's own process and inherits
+# whatever job object/session ties that process to (an RTR runscript
+# session, this repo's own SSH-based real-world test harness, ...) - it
+# gets killed the instant that invoking session ends, possibly before a
+# human ever sees it. Confirmed for real via this repo's own
+# real_world_check_remove_edge_extension.sh: its launch_edge helper hit
+# this exact issue launching Edge for a real install and had to switch to
+# WMI/CIM for the same reason. CIM spawns outside that job, so the
+# relaunched Edge actually survives after this script itself exits.
+function Invoke-EdgeRelaunch {
+  param([array]$ExecutablePaths)
+  $relaunched = $false
+  foreach ($path in $ExecutablePaths) {
+    try {
+      $cmd = "`"$path`""
+      $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd } -ErrorAction Stop
+      if ($result.ReturnValue -ne 0) { throw "Win32_Process.Create returned $($result.ReturnValue)" }
+      $relaunched = $true
+    } catch {
+      Write-EdgeDiag "WARN: failed to relaunch Edge (${path}): $_"
+    }
+  }
+  return $relaunched
+}
+
 # ===== Section 6: Input Decode & Main =====
 
 function Get-EdgeProp {
@@ -307,6 +376,18 @@ function ConvertTo-EdgeBool {
 # level. `reason` is set only for a record the safety guard skipped
 # (Attempted=$false) - contract-standards.md's "Path safety guard on
 # every delete" rule: never a hard failure, just a distinctly-flagged skip.
+#
+# Callers MUST wrap every call to this function in @(...) - e.g.
+# `removals = @(ConvertTo-EdgeRemovalsJson $x)` - never bare
+# `(ConvertTo-EdgeRemovalsJson $x)`. This @() already inside the function
+# does not survive `return`: PowerShell unrolls an array onto the output
+# stream, so a 0-result call yields nothing and a 1-result call yields
+# that single object, and a caller capturing via bare parens gets $null
+# or a bare object instead of an array - only ConvertTo-Json'ing 2+
+# results would look like a JSON array. Confirmed on a real Windows box:
+# bare parens serialize a 1-item result as {"removals":{...}} instead of
+# {"removals":[{...}]}. The @() at the call site re-collects whatever
+# came off the output stream into a real array regardless of count.
 function ConvertTo-EdgeRemovalsJson {
   param([array]$TargetResults)
   return @($TargetResults | ForEach-Object {
@@ -347,7 +428,9 @@ function New-EdgeFailureEnvelope {
     [string]$ExtensionId = $null,
     [string]$RegistryAction = $null,
     $OsMajor = $null,
-    [array]$Removals = @()
+    [array]$Removals = @(),
+    [array]$EdgeProcessesClosed = @(),
+    [bool]$EdgeRelaunched = $false
   )
   Write-EdgeDiag "ERROR: ${Code}: $Message"
   $envelope = [PSCustomObject]@{
@@ -366,8 +449,9 @@ function New-EdgeFailureEnvelope {
     os_major_version = $OsMajor
     removals_found   = $Removals.Count
     removals_removed = @($Removals | Where-Object { $_.Ok }).Count
-    removals         = (ConvertTo-EdgeRemovalsJson $Removals)
-    edge_processes_closed = @()
+    removals         = @(ConvertTo-EdgeRemovalsJson $Removals)
+    edge_processes_closed = @($EdgeProcessesClosed)
+    edge_relaunched  = $EdgeRelaunched
   }
   # Explicit -Depth, minimum 12 per fleet convention - ConvertTo-Json's
   # default depth (2) silently truncates anything nested deeper with no
@@ -389,6 +473,8 @@ function Invoke-RemoveEdgeExtension {
   $registryAction = $null
   $osMajor = $null
   $targetResults = @()
+  $edgeProcessesClosed = @()
+  $edgeExecutablePaths = @()
 
   try {
     $inputObj = $null
@@ -429,8 +515,30 @@ function Invoke-RemoveEdgeExtension {
       }
     }
 
-    # --- Discover + remove on disk, across every local user/profile ---
+    # --- Discover on-disk targets first: closing Edge is only worth doing
+    # if there's actually something to delete, and only Edge itself can be
+    # holding a lock on its own extension files. ---
     $targets = @(Find-EdgeExtensionTargets $extensionId)
+
+    # --- Close Edge BEFORE deleting, not after a successful delete: the
+    # whole point of this opt-in feature is that a running Edge can hold
+    # its own extension files open, making Remove-Item fail even though
+    # nothing else is wrong - gating the close on the delete having
+    # already succeeded (the old behavior) defeated that purpose entirely,
+    # since the exact case that needs Edge closed first is the one where
+    # the delete would otherwise fail. Captures each running process's own
+    # exe path before closing, purely so Invoke-EdgeRelaunch can try to
+    # reopen the same binary afterward - see Section 5's own comment.
+    if ($closeRunningEdge -and -not $dryRun -and $targets.Count -gt 0) {
+      $edgeExecutablePaths = @(Get-EdgeProcessExecutablePaths)
+      try {
+        $edgeProcessesClosed = @(Stop-EdgeProcesses)
+      } catch {
+        Write-EdgeDiag "WARN: failed to close running Edge processes: $_"
+      }
+    }
+
+    # --- Discover + remove on disk, across every local user/profile ---
     $targetResults = @()
     foreach ($t in $targets) {
       # Safety guard first, before EITHER the dry-run short-circuit or a
@@ -468,14 +576,10 @@ function Invoke-RemoveEdgeExtension {
 
     $outcome = Get-EdgeRunOutcome $registryAction $registryResult $targetResults $dryRun
 
-    $edgeProcessesClosed = @()
-    if ($outcome.Status -eq 'success' -and $outcome.Changed -and -not $dryRun -and $closeRunningEdge) {
-      try {
-        $edgeProcessesClosed = @(Stop-EdgeProcesses)
-      } catch {
-        Write-EdgeDiag "WARN: failed to close running Edge processes: $_"
-      }
-    }
+    # Relaunch whatever Edge binaries were closed above, regardless of
+    # whether the deletion itself ended up succeeding - see Section 5 and
+    # Invoke-EdgeRelaunch's own comments.
+    $edgeRelaunched = Invoke-EdgeRelaunch $edgeExecutablePaths
 
     $envelope = [PSCustomObject]@{
       os_family       = $Script:OsFamily
@@ -493,8 +597,9 @@ function Invoke-RemoveEdgeExtension {
       os_major_version = $osMajor
       removals_found   = $targets.Count
       removals_removed = @($targetResults | Where-Object { $_.Attempted -and $_.Ok }).Count
-      removals         = (ConvertTo-EdgeRemovalsJson $targetResults)
+      removals         = @(ConvertTo-EdgeRemovalsJson $targetResults)
       edge_processes_closed = $edgeProcessesClosed
+      edge_relaunched  = $edgeRelaunched
     }
 
     # Explicit -Depth, minimum 12 per fleet convention - see
@@ -503,8 +608,16 @@ function Invoke-RemoveEdgeExtension {
     Write-EdgeDiag "RESULT: $json"
     return $json
   } catch {
+    # Same relaunch attempt as the normal return path (not a finally
+    # block: a failure envelope's edge_relaunched value has to be known
+    # BEFORE the envelope is built, and finally would only run after this
+    # catch already returned) - guarantees Edge still gets a relaunch
+    # attempt even if the exception happened mid-delete-loop, after it was
+    # already closed above.
+    $edgeRelaunched = Invoke-EdgeRelaunch $edgeExecutablePaths
     return New-EdgeFailureEnvelope $startTime $dryRun 'UNHANDLED_ERROR' $_.Exception.Message `
-      -ExtensionId $extensionId -RegistryAction $registryAction -OsMajor $osMajor -Removals $targetResults
+      -ExtensionId $extensionId -RegistryAction $registryAction -OsMajor $osMajor -Removals $targetResults `
+      -EdgeProcessesClosed $edgeProcessesClosed -EdgeRelaunched $edgeRelaunched
   }
 }
 

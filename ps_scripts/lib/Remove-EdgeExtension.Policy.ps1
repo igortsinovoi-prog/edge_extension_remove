@@ -129,18 +129,35 @@ function Set-EdgeExtensionSettingsBlocked {
 # actual execution order, so a registry failure takes priority (matches
 # the fleet's "top-level code = the FIRST failing thing's own
 # classification" rule) over a same-run on-disk failure.
+#
+# `changed` is independent of `status`: the runner always attempts BOTH
+# the registry write and every on-disk deletion regardless of whether the
+# other one failed, so a "failure" run can still have made a real,
+# durable change (registry blocked but one profile's folder delete was
+# locked, or vice versa) - a caller who only checks `status` and skips a
+# `changed:true` failure would miss that the machine's state already
+# moved. `changed` is computed once, up front, and reused by every
+# returned status (failure included) rather than being hardcoded false
+# on the failure paths.
 function Get-EdgeRunOutcome {
   param($RegistryAction, $RegistryResult, [array]$TargetResults, [bool]$DryRun)
 
   $registryFailed = [bool]($RegistryAction -eq 'set' -and $RegistryResult -and $RegistryResult.Attempted -and -not $RegistryResult.Ok)
   $failedTargets = @($TargetResults | Where-Object { $_.Attempted -and -not $_.Ok })
 
+  $registryChanged = [bool]($RegistryAction -eq 'set' -and $RegistryResult -and $RegistryResult.Attempted -and $RegistryResult.Ok)
+  $anyTargetChanged = $false
+  foreach ($t in $TargetResults) {
+    if ($t.Attempted -and $t.Ok -and -not $t.PathExistsAfter) { $anyTargetChanged = $true }
+  }
+  $changed = [bool]($registryChanged -or $anyTargetChanged)
+
   if ($registryFailed) {
     $msg = 'failed to write ExtensionSettings registry policy'
     if ($RegistryResult.Stderr) { $msg = "${msg}: $($RegistryResult.Stderr)" }
     return [PSCustomObject]@{
       Status  = 'failure'
-      Changed = $false
+      Changed = $changed
       Error   = [PSCustomObject]@{ Code = 'POLICY_WRITE_FAILED'; Message = $msg }
     }
   }
@@ -152,7 +169,7 @@ function Get-EdgeRunOutcome {
     if ($first.Stderr) { $msg = "${msg}: $($first.Stderr)" }
     return [PSCustomObject]@{
       Status  = 'failure'
-      Changed = $false
+      Changed = $changed
       Error   = [PSCustomObject]@{ Code = 'DELETE_FAILED'; Message = $msg }
     }
   }
@@ -160,13 +177,6 @@ function Get-EdgeRunOutcome {
   if ($DryRun) {
     return [PSCustomObject]@{ Status = 'skipped'; Changed = $false; Error = $null }
   }
-
-  $registryChanged = [bool]($RegistryAction -eq 'set' -and $RegistryResult -and $RegistryResult.Attempted -and $RegistryResult.Ok)
-  $anyTargetChanged = $false
-  foreach ($t in $TargetResults) {
-    if ($t.Attempted -and $t.Ok -and -not $t.PathExistsAfter) { $anyTargetChanged = $true }
-  }
-  $changed = [bool]($registryChanged -or $anyTargetChanged)
 
   if (-not $changed -and $RegistryAction -eq 'noop' -and $TargetResults.Count -eq 0) {
     return [PSCustomObject]@{ Status = 'skipped'; Changed = $false; Error = $null }

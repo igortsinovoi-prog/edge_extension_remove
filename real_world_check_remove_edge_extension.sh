@@ -64,7 +64,7 @@
 #   7  mixed-case extension_id input still finds/removes the real lowercase on-disk folder
 #   8  a second, real, unrelated extension id already present in ExtensionSettings survives our write untouched
 #   9  close_running_edge:false (default) with a real msedge.exe running -> left running
-#  10  close_running_edge:true with a real msedge.exe running -> force-closed
+#  10  close_running_edge:true with a real msedge.exe running -> force-closed, then relaunched
 #  11  Policies\Microsoft\Edge registry key entirely absent (fresh-machine shape) -> key hierarchy created, still succeeds
 #  12  Edge's own real profile state (Preferences/Secure Preferences - not just our on-disk folder check) no
 #      longer references the extension after removal + a real relaunch to reconcile - with a positive control
@@ -74,6 +74,11 @@
 #  13  after removal, the resulting "blocked" policy actually prevents installation - proven by trying to force
 #      the same id via a second, independent real policy (ExtensionInstallForcelist) and confirming it never
 #      installs, reusing the same launch+poll machinery already proven reliable for the real install above
+#  14  a file locked inside the extension folder (by a separate deterministic process, not Edge itself - see
+#      the scenario's own comment for why) with a real Edge also running and close_running_edge:true -> Edge
+#      still gets closed before the delete is attempted and relaunched after, but the delete still fails
+#      gracefully (DELETE_FAILED, not a crash) since something else entirely holds the lock; changed is still
+#      true because the registry write succeeded independently. A second run after releasing the lock succeeds.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -637,6 +642,78 @@ Write-Output ([bool](Get-Process -Name msedge -ErrorAction SilentlyContinue))
 PS
 }
 
+# lock_file_in_extension <user> <profile> <ext_id> - opens a real exclusive
+# (FileShare.None) read handle on a real file inside the extension's own
+# on-disk folder, simulating "some process still has one of this
+# extension's files open" (which is exactly the situation
+# close_running_edge is meant to help with when that process is Edge
+# itself) - independent of whatever Edge itself happens to be doing, so
+# this is deterministic instead of depending on Chromium's own internal
+# file-handle behavior. Sets $LOCKED_FILE_PATH (informational) and
+# $LOCK_RELEASE_FILE (consumed by release_file_lock).
+#
+# Same WMI/CIM Win32_Process::Create technique as launch_edge, and for the
+# identical reason (see its own comment): a lock-holding process started
+# as a normal child of this SSH session would be killed the instant this
+# function's remote_ps call returns, before the lock could ever matter to
+# the scenario that runs after it.
+#
+# The holder script is passed via -EncodedCommand (base64 UTF-16LE)
+# instead of writing an intermediate .ps1 file to disk: it sidesteps the
+# multi-level quoting a written-then-invoked file would need here (this
+# function is itself inside a bash heredoc, generating a PowerShell string
+# that launches ANOTHER PowerShell process).
+LOCKED_FILE_PATH=""
+LOCK_RELEASE_FILE=""
+lock_file_in_extension() {
+  local user="$1" profile="$2" ext_id="$3"
+  local ext_dir="C:\\Users\\$user\\AppData\\Local\\Microsoft\\Edge\\User Data\\$profile\\Extensions\\$ext_id"
+
+  LOCKED_FILE_PATH="$(remote_ps <<PS | tr -d '\r'
+\$f = Get-ChildItem -LiteralPath "$ext_dir" -Recurse -File | Select-Object -First 1
+if (\$f) { Write-Output \$f.FullName }
+PS
+)"
+  if [[ -z "$LOCKED_FILE_PATH" ]]; then
+    echo "Error: no file found under $ext_dir to lock" >&2
+    return 1
+  fi
+
+  LOCK_RELEASE_FILE="C:\\Users\\${user}\\edge_rwc_lock_release_$$_${RANDOM}.flag"
+  local holder_src holder_b64
+  holder_src=$(cat <<EOF
+\$target = '$LOCKED_FILE_PATH'
+\$release = '$LOCK_RELEASE_FILE'
+\$fs = [System.IO.File]::Open(\$target, 'Open', 'Read', 'None')
+while (-not (Test-Path -LiteralPath \$release)) { Start-Sleep -Milliseconds 200 }
+\$fs.Close()
+EOF
+)
+  holder_b64="$(python3 -c "import base64,sys; print(base64.b64encode(sys.argv[1].encode('utf-16-le')).decode())" "$holder_src")"
+
+  remote_ps <<PS >/dev/null
+\$cmd = "powershell -NoProfile -EncodedCommand $holder_b64"
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = \$cmd } | Out-Null
+PS
+  sleep 2
+}
+
+# Signals the detached holder process (from lock_file_in_extension) to
+# close its handle and exit, then cleans up the release-flag file. Safe to
+# call even if no lock is currently held (e.g. lock_file_in_extension
+# itself failed) - it's a no-op in that case.
+release_file_lock() {
+  [[ -z "$LOCK_RELEASE_FILE" ]] && return 0
+  remote_ps <<PS >/dev/null 2>&1 || true
+New-Item -ItemType File -Path "$LOCK_RELEASE_FILE" -Force | Out-Null
+PS
+  sleep 2
+  remote_ps <<PS >/dev/null 2>&1 || true
+Remove-Item -LiteralPath "$LOCK_RELEASE_FILE" -Force -ErrorAction SilentlyContinue
+PS
+  LOCK_RELEASE_FILE=""
+}
+
 kill_any_msedge() {
   remote_ps <<'PS' >/dev/null 2>&1 || true
 Get-Process -Name msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -822,6 +899,7 @@ cleanup_all() {
   CLEANUP_DONE=1
   echo
   echo "=== Cleanup ==="
+  release_file_lock || true
   kill_any_msedge || true
   clear_forcelist_entry || true
   clear_extension_everywhere "$TEST_USER" "$REAL_EXT_ID" || true
@@ -853,6 +931,16 @@ json_field() {
   # for this envelope's flat/scalar fields.
   local json="$1" field="$2"
   printf '%s' "$json" | grep -oE "\"$field\":(\"[^\"]*\"|[a-zA-Z0-9_.]+)" | head -1 | sed -E "s/\"$field\"://; s/^\"//; s/\"\$//"
+}
+json_error_code() {
+  # error is a nested {code, message} object - json_field's own
+  # single-level extraction can't reach into it.
+  printf '%s' "$1" | python3 -c 'import json, sys
+try:
+    d = json.load(sys.stdin)
+    print((d.get("error") or {}).get("code") or "")
+except Exception:
+    print("")'
 }
 
 echo "############################################################"
@@ -1053,7 +1141,7 @@ if should_run_scenario 9; then
 fi
 
 if should_run_scenario 10; then
-  echo; echo "=== Scenario 10: close_running_edge=true, real Edge running -> force-closed ==="
+  echo; echo "=== Scenario 10: close_running_edge=true, real Edge running -> force-closed, then relaunched ==="
   clear_extension_everywhere "$TEST_USER" "$REAL_EXT_ID"
   reg_delete_key_entirely
   reseed_real_extension "$TEST_USER" "Default" "$REAL_EXT_ID"
@@ -1062,9 +1150,68 @@ if should_run_scenario 10; then
   assert_eq "Edge really running before" "True" "$running_before"
   env="$(run_dist_script "{\"extension_id\":\"$REAL_EXT_ID\",\"close_running_edge\":true}" false)"
   assert_eq "status success" "success" "$(json_field "$env" status)"
-  sleep 2
+  assert_eq "edge_relaunched true" "true" "$(json_field "$env" edge_relaunched)"
+  sleep 5
   running_after="$(msedge_running)"
-  assert_eq "Edge closed" "False" "$running_after"
+  assert_eq "Edge is running again (relaunched)" "True" "$running_after"
+  kill_any_msedge
+fi
+
+if should_run_scenario 14; then
+  echo; echo "=== Scenario 14: a file locked inside the extension folder -> graceful DELETE_FAILED (not a crash), Edge still closed+relaunched, then succeeds once the lock is gone ==="
+  # Real Edge, confirmed directly against this real Edge build (see the
+  # commit that added this scenario), does NOT hold a lock on its own
+  # Extensions\<id>\... code files merely by having the extension
+  # installed/enabled, or even by browsing to one of those files via a
+  # file:// URL - a full recursive delete of a real extension's folder
+  # succeeded while a real Edge instance had that same extension actively
+  # loaded. So this scenario locks a file with a separate, deterministic
+  # process instead (lock_file_in_extension) rather than depending on
+  # Chromium's own file-handle behavior, which doesn't reproduce this on
+  # its own. It still runs against a REAL running Edge at the same time,
+  # so it genuinely exercises: Edge gets closed before the delete is
+  # attempted, the delete still fails gracefully because something ELSE
+  # entirely (not Edge) holds the lock, and Edge still gets relaunched
+  # despite that failure - then a second run succeeds once the lock is
+  # released.
+  clear_extension_everywhere "$TEST_USER" "$REAL_EXT_ID"
+  reg_delete_key_entirely
+  reseed_real_extension "$TEST_USER" "Default" "$REAL_EXT_ID"
+  launch_edge
+  running_before="$(msedge_running)"
+  assert_eq "Edge really running before" "True" "$running_before"
+
+  if lock_file_in_extension "$TEST_USER" "Default" "$REAL_EXT_ID"; then
+    echo "  Locked: $LOCKED_FILE_PATH"
+
+    env="$(run_dist_script "{\"extension_id\":\"$REAL_EXT_ID\",\"close_running_edge\":true}" false)"
+    assert_eq "status failure (graceful, not a crash)" "failure" "$(json_field "$env" status)"
+    assert_eq "error code DELETE_FAILED" "DELETE_FAILED" "$(json_error_code "$env")"
+    assert_eq "registry_action still set" "set" "$(json_field "$env" registry_action)"
+    # Regression check for the separate changed-flag fix: the registry
+    # write here genuinely succeeded even though the on-disk delete
+    # didn't, so changed must still be true.
+    assert_eq "changed true (partial change: registry succeeded even though the delete didn't)" "true" "$(json_field "$env" changed)"
+    assert_eq "edge_relaunched true (Edge still gets relaunched despite the delete failing)" "true" "$(json_field "$env" edge_relaunched)"
+    sleep 5
+    edge_relaunched_running="$(msedge_running)"
+    assert_eq "Edge is actually running again" "True" "$edge_relaunched_running"
+    kill_any_msedge
+
+    release_file_lock
+    echo "  Lock released."
+
+    reg_delete_key_entirely
+    env="$(run_dist_script "{\"extension_id\":\"$REAL_EXT_ID\"}" false)"
+    assert_eq "status success once the lock is gone" "success" "$(json_field "$env" status)"
+    assert_eq "removals_removed 1 once the lock is gone" "1" "$(json_field "$env" removals_removed)"
+    exists_after="$(path_exists "C:\\Users\\$TEST_USER\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Extensions\\$REAL_EXT_ID")"
+    assert_eq "real extension folder actually gone" "False" "$exists_after"
+  else
+    echo "  FAIL: could not establish a file lock inside the extension folder - skipping this scenario's checks"
+    FAIL_COUNT=$((FAIL_COUNT+1))
+  fi
+  kill_any_msedge
 fi
 
 if should_run_scenario 11; then

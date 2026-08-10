@@ -30,6 +30,17 @@ BeforeAll {
     [void]$script:DirectoryPaths.Add($script:JdoeExtPath)
     [void]$script:ExistingPaths.Add($script:JdoeExtPath)
   }
+
+  # A second profile on the same user, so a run finds 2 targets instead of
+  # 1 - needed to tell apart "removals[] is always an array" from the
+  # coincidental case of it happening to hold exactly 2 items already.
+  function Seed-TwoInstalledExtensions {
+    Seed-InstalledExtension
+    $script:JdoeProfile1ExtPath = "C:\Users\jdoe\AppData\Local\Microsoft\Edge\User Data\Profile 1\Extensions\$($script:ExtId)"
+    $script:ChildDirNames['C:\Users\jdoe\AppData\Local\Microsoft\Edge\User Data'] = @('Default', 'Profile 1')
+    [void]$script:DirectoryPaths.Add($script:JdoeProfile1ExtPath)
+    [void]$script:ExistingPaths.Add($script:JdoeProfile1ExtPath)
+  }
 }
 
 Describe 'Remove-EdgeExtension.Runner' {
@@ -45,7 +56,17 @@ Describe 'Remove-EdgeExtension.Runner' {
       RegistryWriteOk    = $true
       RegistryWriteLog   = (New-Object System.Collections.Generic.List[object])
       RunningEdgePids    = @()
+      # When $true, Remove-EdgePath's mock simulates Edge itself holding a
+      # lock on the extension's files: delete fails until the 'close'
+      # marker has already landed in $script:CallOrder, i.e. until
+      # Stop-EdgeProcesses has actually run first.
+      SimulateEdgeLock   = $false
     }
+    $script:RelaunchLog = New-Object System.Collections.Generic.List[object]
+    # Records the relative order mocked side effects actually fire in, so
+    # tests can assert "Edge was closed before any delete was attempted"
+    # instead of just checking that both eventually happened.
+    $script:CallOrder = New-Object System.Collections.Generic.List[object]
 
     Mock Write-EdgeDiag { }
     Mock Test-EdgePathExists {
@@ -64,6 +85,10 @@ Describe 'Remove-EdgeExtension.Runner' {
     Mock Remove-EdgePath {
       param($Path)
       $script:RemoveLog.Add($Path)
+      $script:CallOrder.Add('remove')
+      if ($script:MockConfig.SimulateEdgeLock -and -not $script:CallOrder.Contains('close')) {
+        return $false
+      }
       if (-not $script:MockConfig.RemoveOk) { return $false }
       [void]$script:ExistingPaths.Remove($Path)
       [void]$script:DirectoryPaths.Remove($Path)
@@ -82,6 +107,36 @@ Describe 'Remove-EdgeExtension.Runner' {
     Mock Get-EdgeProcessIds {
       return $script:MockConfig.RunningEdgePids
     }
+    # Real-world coupling: a machine only has an exe path to report if it
+    # actually has a running msedge.exe to query it from - deriving this
+    # from RunningEdgePids (rather than a second, independently-set config
+    # field) keeps that coupling true in the mocks too.
+    Mock Get-EdgeProcessExecutablePaths {
+      if (@($script:MockConfig.RunningEdgePids).Count -gt 0) {
+        return @('C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')
+      }
+      return @()
+    }
+    # Invoke-EdgeRelaunch uses WMI/CIM (Win32_Process::Create), not
+    # Start-Process - see its own comment for why. Get-EdgeSerialNumber's
+    # Get-CimInstance call is a different cmdlet entirely, so mocking this
+    # one doesn't touch that.
+    Mock Invoke-CimMethod {
+      param($ClassName, $MethodName, $Arguments)
+      if ($ClassName -eq 'Win32_Process' -and $MethodName -eq 'Create') {
+        $script:RelaunchLog.Add($Arguments.CommandLine)
+      }
+      return [PSCustomObject]@{ ReturnValue = 0 }
+    }
+    # Default: no target is behind a reparse point. Test-EdgeReparsePointAncestor's
+    # real implementation calls the real Get-Item on the ancestor chain,
+    # which isn't mocked - against these tests' fake, mock-only paths (which
+    # don't exist on the real test-runner filesystem) it would throw and
+    # the guard fails closed (by design, see the function's own comment),
+    # silently turning every "real removal" test into a guard-skip instead
+    # of an actual delete. The dedicated safety-guard test overrides this
+    # back to $true.
+    Mock Test-EdgeReparsePointAncestor { $false }
     Mock Stop-Process {
       # Real Stop-Process declares -Id as [int[]], so Pester's mock proxy
       # (which mirrors the real cmdlet's parameter types) coerces even a
@@ -99,6 +154,7 @@ Describe 'Remove-EdgeExtension.Runner' {
     Mock Invoke-EdgeCloseMainWindow {
       param($ProcessId)
       $script:GracefulCloseLog.Add($ProcessId)
+      $script:CallOrder.Add('close')
       $script:MockConfig.RunningEdgePids = @()
     }
     Mock Start-Sleep { }
@@ -244,22 +300,88 @@ Describe 'Remove-EdgeExtension.Runner' {
       $script:StopProcessLog.Count | Should -Be 0
     }
 
-    It 'close_running_edge=true and a real change happened -> stops Edge' {
+    It 'close_running_edge=true and a real change happened -> stops Edge and relaunches it' {
       Seed-InstalledExtension
       $script:MockConfig.RunningEdgePids = @(999)
       $b64 = New-EncodedInput @{ extension_id = $script:ExtId; close_running_edge = $true } $false
       $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
       $env.edge_processes_closed | Should -Contain 999
-      $script:StopProcessLog | Should -Contain 999
+      # Not $script:StopProcessLog: the default Invoke-EdgeCloseMainWindow
+      # mock simulates a successful graceful close, so the force-kill
+      # (Stop-Process) path is correctly never reached - assert on the
+      # graceful-close log instead.
+      $script:GracefulCloseLog | Should -Contain 999
+      $env.edge_relaunched | Should -BeTrue
+      $script:RelaunchLog | Should -Contain '"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"'
     }
 
-    It 'close_running_edge=true but dry_run -> never stops Edge' {
+    It 'close_running_edge=true but dry_run -> never stops Edge, never relaunches it' {
       Seed-InstalledExtension
       $script:MockConfig.RunningEdgePids = @(999)
       $b64 = New-EncodedInput @{ extension_id = $script:ExtId; close_running_edge = $true } $true
       $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
       $env.edge_processes_closed.Count | Should -Be 0
       $script:StopProcessLog.Count | Should -Be 0
+      $env.edge_relaunched | Should -BeFalse
+      $script:RelaunchLog.Count | Should -Be 0
+    }
+
+    It 'close_running_edge=true but nothing found on disk -> Edge is never touched' {
+      # No Seed-InstalledExtension: extension isn't installed anywhere, so
+      # there's nothing on disk that closing Edge could help unlock.
+      [void]$script:DirectoryPaths.Add('C:\Users')
+      $script:ChildDirNames['C:\Users'] = @()
+      $script:MockConfig.RunningEdgePids = @(999)
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId; close_running_edge = $true } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.edge_processes_closed.Count | Should -Be 0
+      $env.edge_relaunched | Should -BeFalse
+      $script:GracefulCloseLog.Count | Should -Be 0
+      $script:RelaunchLog.Count | Should -Be 0
+    }
+
+    It 'Edge is closed before the on-disk delete is attempted, not after (ordering)' {
+      Seed-InstalledExtension
+      $script:MockConfig.RunningEdgePids = @(999)
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId; close_running_edge = $true } $false
+      [void](Invoke-RemoveEdgeExtension $b64)
+      $script:CallOrder.IndexOf('close') | Should -BeGreaterOrEqual 0
+      $script:CallOrder.IndexOf('remove') | Should -BeGreaterOrEqual 0
+      $script:CallOrder.IndexOf('close') | Should -BeLessThan $script:CallOrder.IndexOf('remove')
+    }
+
+    It 'a file locked by a running Edge is removed successfully once Edge is closed first' {
+      Seed-InstalledExtension
+      $script:MockConfig.RunningEdgePids = @(999)
+      $script:MockConfig.SimulateEdgeLock = $true
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId; close_running_edge = $true } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.status | Should -Be 'success'
+      $env.removals_removed | Should -Be 1
+      $env.edge_relaunched | Should -BeTrue
+    }
+
+    It 'without close_running_edge, the same Edge-held lock makes the delete fail (baseline the ordering fix addresses)' {
+      Seed-InstalledExtension
+      $script:MockConfig.RunningEdgePids = @(999)
+      $script:MockConfig.SimulateEdgeLock = $true
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.status | Should -Be 'failure'
+      $env.error.code | Should -Be 'DELETE_FAILED'
+      $env.removals_removed | Should -Be 0
+    }
+
+    It 'Edge is still relaunched even when the on-disk delete ultimately fails (partial failure should not leave Edge closed)' {
+      Seed-InstalledExtension
+      $script:MockConfig.RunningEdgePids = @(999)
+      $script:MockConfig.RemoveOk = $false
+      $b64 = New-EncodedInput @{ extension_id = $script:ExtId; close_running_edge = $true } $false
+      $env = (Invoke-RemoveEdgeExtension $b64) | ConvertFrom-Json
+      $env.status | Should -Be 'failure'
+      $env.edge_processes_closed | Should -Contain 999
+      $env.edge_relaunched | Should -BeTrue
+      $script:RelaunchLog | Should -Contain '"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"'
     }
 
     It 'mixed-case extension_id is normalized before use' {
@@ -311,6 +433,63 @@ Describe 'Remove-EdgeExtension.Runner' {
       $raw | Should -Match '"registry_action"'
       $raw | Should -Match '"removals_found"'
       $raw | Should -Not -Match '"OsFamily"'
+    }
+
+    # PowerShell's own ConvertTo-Json collapses a nested array property down
+    # to a bare JSON object when it holds exactly 0 or 1 items, unless the
+    # producing call is wrapped in @(...) at the call site - confirmed for
+    # real on a Windows box: bare parens serialized 1 removal as
+    # {"removals":{...}} instead of {"removals":[{...}]}. These lock in the
+    # array shape at all three counts so that regression can't sneak back
+    # in behind a passing test suite (the 1-item case especially: a caller
+    # doing $env.removals[0] wouldn't even notice removals had silently
+    # become a bare object, since PowerShell lets you index a scalar at
+    # [0]).
+    Context 'removals[] is a JSON array regardless of item count' {
+      It '0 removals -> removals is an empty array, not null or {}' {
+        [void]$script:DirectoryPaths.Add('C:\Users')
+        $script:ChildDirNames['C:\Users'] = @()
+        $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+        $raw = Invoke-RemoveEdgeExtension $b64
+        $raw | Should -Match '"removals":\[\]'
+        $env = $raw | ConvertFrom-Json
+        , $env.removals | Should -BeOfType [array]
+        $env.removals.Count | Should -Be 0
+      }
+
+      It '1 removal -> removals is a 1-element array, not a bare object' {
+        Seed-InstalledExtension
+        $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+        $raw = Invoke-RemoveEdgeExtension $b64
+        $raw | Should -Match '"removals":\[\{'
+        $env = $raw | ConvertFrom-Json
+        , $env.removals | Should -BeOfType [array]
+        $env.removals.Count | Should -Be 1
+        $env.removals[0].path | Should -Be $script:JdoeExtPath
+      }
+
+      It '2 removals -> removals is a 2-element array' {
+        Seed-TwoInstalledExtensions
+        $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+        $raw = Invoke-RemoveEdgeExtension $b64
+        $raw | Should -Match '"removals":\[\{.*\},\{.*\}\]'
+        $env = $raw | ConvertFrom-Json
+        $env.removals.Count | Should -Be 2
+        $paths = @($env.removals | ForEach-Object { $_.path })
+        $paths | Should -Contain $script:JdoeExtPath
+        $paths | Should -Contain $script:JdoeProfile1ExtPath
+      }
+
+      It 'failure envelope with 1 removal -> removals is still an array' {
+        Seed-InstalledExtension
+        $script:MockConfig.RemoveOk = $false
+        $b64 = New-EncodedInput @{ extension_id = $script:ExtId } $false
+        $raw = Invoke-RemoveEdgeExtension $b64
+        $raw | Should -Match '"removals":\[\{'
+        $env = $raw | ConvertFrom-Json
+        , $env.removals | Should -BeOfType [array]
+        $env.removals.Count | Should -Be 1
+      }
     }
 
     It 'existing unrelated ExtensionSettings entries are preserved' {

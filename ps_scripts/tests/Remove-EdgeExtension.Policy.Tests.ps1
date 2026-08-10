@@ -178,6 +178,22 @@ Describe 'Get-EdgeRunOutcome' {
     $o.Error.PSObject.Properties.Name | Should -Not -Contain 'Stderr'
   }
 
+  It 'registry write fails, nothing found on disk -> failure, not changed' {
+    $regResult = [PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'access denied' }
+    $o = Get-EdgeRunOutcome 'set' $regResult @() $false
+    $o.Status | Should -Be 'failure'
+    $o.Changed | Should -BeFalse
+  }
+
+  It 'registry write fails BUT an on-disk target was actually deleted -> failure, still changed (partial change is still a change)' {
+    $regResult = [PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'access denied' }
+    $targets = @([PSCustomObject]@{ Attempted = $true; Ok = $true; Stderr = ''; PathExistsAfter = $false })
+    $o = Get-EdgeRunOutcome 'set' $regResult $targets $false
+    $o.Status | Should -Be 'failure'
+    $o.Error.Code | Should -Be 'POLICY_WRITE_FAILED'
+    $o.Changed | Should -BeTrue
+  }
+
   It 'one target removal fails -> failure, DELETE_FAILED, message includes its stderr' {
     $targets = @(
       [PSCustomObject]@{ Attempted = $true; Ok = $true; Stderr = ''; PathExistsAfter = $false }
@@ -187,6 +203,33 @@ Describe 'Get-EdgeRunOutcome' {
     $o.Status | Should -Be 'failure'
     $o.Error.Code | Should -Be 'DELETE_FAILED'
     $o.Error.Message | Should -Match 'locked file'
+  }
+
+  It 'one target removal fails but another target was actually deleted -> failure, still changed' {
+    $targets = @(
+      [PSCustomObject]@{ Attempted = $true; Ok = $true; Stderr = ''; PathExistsAfter = $false }
+      [PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'locked file'; PathExistsAfter = $true }
+    )
+    $o = Get-EdgeRunOutcome 'noop' $null $targets $false
+    $o.Status | Should -Be 'failure'
+    $o.Changed | Should -BeTrue
+  }
+
+  It 'on-disk removal fails BUT the registry write actually succeeded -> failure, still changed' {
+    $regResult = [PSCustomObject]@{ Attempted = $true; Ok = $true; Stderr = '' }
+    $targets = @([PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'locked file'; PathExistsAfter = $true })
+    $o = Get-EdgeRunOutcome 'set' $regResult $targets $false
+    $o.Status | Should -Be 'failure'
+    $o.Error.Code | Should -Be 'DELETE_FAILED'
+    $o.Changed | Should -BeTrue
+  }
+
+  It 'everything fails, nothing found deleted or written -> failure, not changed' {
+    $regResult = [PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'access denied' }
+    $targets = @([PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'locked file'; PathExistsAfter = $true })
+    $o = Get-EdgeRunOutcome 'set' $regResult $targets $false
+    $o.Status | Should -Be 'failure'
+    $o.Changed | Should -BeFalse
   }
 
   It 'a target skipped by the safety guard (Attempted=$false) is never counted as a failure' {
@@ -202,5 +245,13 @@ Describe 'Get-EdgeRunOutcome' {
     $targets = @([PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'locked file'; PathExistsAfter = $true })
     $o = Get-EdgeRunOutcome 'set' $regResult $targets $false
     $o.Error.Code | Should -Be 'POLICY_WRITE_FAILED'
+  }
+
+  It 'registry failure takes priority for the error code even when the on-disk side is what actually changed' {
+    $regResult = [PSCustomObject]@{ Attempted = $true; Ok = $false; Stderr = 'access denied' }
+    $targets = @([PSCustomObject]@{ Attempted = $true; Ok = $true; Stderr = ''; PathExistsAfter = $false })
+    $o = Get-EdgeRunOutcome 'set' $regResult $targets $false
+    $o.Error.Code | Should -Be 'POLICY_WRITE_FAILED'
+    $o.Changed | Should -BeTrue
   }
 }
